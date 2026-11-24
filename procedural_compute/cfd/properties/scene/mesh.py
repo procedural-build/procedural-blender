@@ -179,7 +179,7 @@ class SCENE_PROPS_COMPUTE_CFDMesh(bpy.types.PropertyGroup):
         if len(candidates) > 1:
             print(f"WARNING: Multiple ({len(bounding_boxes)}) bounding boxes found in scene visible objects.  Selecting first")
         elif len(candidates) == 0:
-            raise ValueError(f"ERROR: No object with name matching {object_name}\..* in visible objects")
+            raise ValueError(f"ERROR: No object with name matching {object_name}\\..* in visible objects")
         return candidates[0]
 
     def get_bounds(self):

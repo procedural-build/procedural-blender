@@ -8,27 +8,31 @@
 
 
 import bpy
-from procedural_compute.core.utils import make_tuples
 
 
 class SCENE_PROPS_COMPUTE_CORE_AUTH(bpy.types.PropertyGroup):
-    # Server login and token properties
-    host: bpy.props.StringProperty(name="Host", default='https://compute.procedural.build', description="Compute host server")
-    username: bpy.props.StringProperty(name="Username", default='', description="Compute username")
-    password: bpy.props.StringProperty(name="Password", default='', description="Compute password")
-    access_token: bpy.props.StringProperty(name="Access Token", default='', description="Access Token")
-    refresh_token: bpy.props.StringProperty(name="Refresh Token", default='', description="Refresh Token")
+    # Accounts session and the compute gateway.
+    accounts_host: bpy.props.StringProperty(name="Accounts", default='http://localhost:8090', description="auth-accounts-service URL")
+    host: bpy.props.StringProperty(name="Gateway", default='http://localhost:8000', description="compute-api-gateway URL")
+    company_id: bpy.props.StringProperty(name="Company", default='', description="Accounts company id or slug sent as X-Company-Id")
+    companies: bpy.props.StringProperty(name="Companies", default='', description="Companies returned at login")
+    username: bpy.props.StringProperty(name="Username", default='', description="Accounts username")
+    password: bpy.props.StringProperty(name="Password", default='', description="Accounts password")
+    access_token: bpy.props.StringProperty(name="Access Token", default='', description="Bearer access token")
+    refresh_token: bpy.props.StringProperty(name="Refresh Token", default='', description="Refresh token kept in memory after login")
     expire_time: bpy.props.StringProperty(name="Expires in", default='', description="Token expires in seconds")
 
 
     def draw_menu(self, layout):
-        sc = bpy.context.scene
-
         L = layout.box()
 
         L.row().label(text="Authentication")
 
+        L.row().prop(self, "accounts_host")
         L.row().prop(self, "host")
+        L.row().prop(self, "company_id")
+        if self.companies:
+            L.row().label(text=self.companies)
         L.row().prop(self, "username")
         L.row().prop(self, "password")
 

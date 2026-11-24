@@ -1,5 +1,4 @@
 import bpy
-from procedural_compute.core.utils import make_tuples
 
 
 class SCENE_PROPS_COMPUTE_CORE_TASK(bpy.types.PropertyGroup):

@@ -7,7 +7,10 @@
 ###########################################################
 
 import bpy
-import bgl
+try:
+    import bgl
+except ImportError:
+    bgl = None
 import blf
 
 from math import radians, pi, cos, sin
@@ -20,6 +23,8 @@ daylines = [[(0,0,0)]*24*4]*12
 loops = [[(0,0,0)]*365]*24
 
 def draw_sunpath_callback(self, context):
+    if bgl is None:
+        return
 
     def drawLine(points, loop=False, color=(0.1, 0.4, 0.8, 0.8), thickness=2):
         bgl.glLineWidth(thickness)
@@ -35,10 +40,10 @@ def draw_sunpath_callback(self, context):
 
     def dayPoints(Month, Day):
         sc = bpy.context.scene
-        N = sc.Site.northAxis
-        Long = sc.Site.longitude
-        Lat = sc.Site.latitude
-        TimeZone = sc.Site.timezone
+        N = sc.Compute.site.northAxis
+        Long = sc.Compute.site.longitude
+        Lat = sc.Compute.site.latitude
+        TimeZone = sc.Compute.site.timezone
         dt = 4 # timesteps per hour
         coords = [(0.0,0.0,0.0)]*(24*dt)
         i = 0
@@ -66,7 +71,7 @@ def draw_sunpath_callback(self, context):
             return [(R*X+O[0], R*Y+O[1], O[2]), (R*f*X+O[0], R*f*Y+O[1], O[2])]
         sc = bpy.context.scene
         R = sc.ODS_SUN.arcRadius
-        N = sc.Site.northAxis
+        N = sc.Compute.site.northAxis
         O = sc.ODS_SUN.sunpath.pos
         T = [N+(i*2*pi/360) for i in range(360)]
         # Draw inner concentric circles
@@ -114,7 +119,7 @@ def draw_sunpath_callback(self, context):
     def drawTime():
         font_size = 20
         (r,g,b,alpha)=(1.0,1.0,1.0,1.0)
-        blf.size(0, font_size, 72)
+        blf.size(0, font_size)
         (pos_x, pos_y) = getTextLocation()
         blf.position(0, pos_x, pos_y , 0)
         bgl.glBlendColor(r, g, b, alpha)

@@ -22,8 +22,14 @@ from procedural_compute.core.utils.subprocesses import waitSTDOUT
 from procedural_compute.core.utils.secrets import secure_login
 import procedural_compute.cfd.solvers
 
-from procedural_compute.core.utils.compute.auth import USER, User
-from procedural_compute.core.utils.compute.view import GenericViewSet
+from procedural_compute.core.utils.compute.view import (
+    delete_task_file,
+    launch_task,
+    list_project_tasks,
+    list_task_files,
+    put_task_file,
+    sync_project_and_task,
+)
 
 from .utils import (
     get_sets_from_selected, 
@@ -49,27 +55,10 @@ def get_system_properties():
     return (project_id, task_id, control_properties, solver_properties, _settings)
 
 
-def get_or_create_task(self, project_id, name, parent_task_id, dependent_on=None, config=None):
-    query_params = {
-        'name': name,
-        'parent': parent_task_id,
-    }
-    if dependent_on is not None:
-        query_params.update({'dependent_on': dependent_on})
-
-    if not config:
-        config = {'task_type': 'empty'}
-
-    action_task = GenericViewSet(
-        f'/api/project/{project_id}/task/'
-    ).get_or_create(
-        query_params,
-        {
-            'config': config
-        },
-        create = True
-    )
-    return action_task
+def launch_cfd_task(name, config):
+    """Submit a CFD run and write its MagPy config.json."""
+    settings = bpy.context.scene.Compute.CFD.task
+    return launch_task(settings, name, config, task_type="cfd")
 
 
 class SCENE_OT_cfdOperators(bpy.types.Operator):
@@ -102,58 +91,27 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
 
     def get_or_create_project_and_task(self, context):
         _settings = bpy.context.scene.Compute.CFD.task
-        project_name = _settings.project_name.strip()
-        project_number = _settings.project_number
-        task_name = _settings.task_name.strip()
-
-        # Get the list of projects
-        if not project_number:
-            project_list = GenericViewSet('/api/project/').list()
-            project_number = len(project_list) or 1
-
-        # Get or create the project
-        project = GenericViewSet('/api/project/').get_or_create(
-            { 'name': project_name },
-            create_params = { 'number': project_number or None },
-            create=True
-        )
-        if project:
-            _settings.project_name = project.get('name')
-            _settings.project_number = str(project.get('number')) or ""
-            _settings.project_id = project.get('uid')
-            _settings.project_data = json.dumps(project)
-
-        # We won't get here unless the getting of project succeded
-        task  = GenericViewSet(f"/api/project/{project['uid']}/task/").get_or_create(
-            { 'name': task_name },
-            create_params = {
-                'config': {
-                    'case_dir': 'foam',
-                    'task_type': 'parent'
-                }
-            },
-            create = True
-        )
-        if task:
-            _settings.task_name = task.get('name')
-            _settings.task_id = task.get('uid')
-            _settings.task_data = json.dumps(task)
-
-        return {
-            'project': project,
-            'task': task
-        }
+        return sync_project_and_task(_settings)
 
     def open_in_browser(self, context):
+        auth = bpy.context.scene.Compute.auth
         _settings = bpy.context.scene.Compute.CFD.task
-        project_id = _settings.project_id
+        host = auth.host.rstrip("/")
         task_id = _settings.task_id
-        bpy.ops.wm.url_open(
-            url=f"https://compute.procedural.build/project/{project_id}/task/"
-        )
+        url = f"{host}/v1/task/{task_id}" if task_id else f"{host}/v1/project"
+        bpy.ops.wm.url_open(url=url)
 
     def upload_geometry(self, context):
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
+        settings = bpy.context.scene.Compute.CFD.task
+        if not settings.task_id:
+            launch_cfd_task(settings.task_name.strip() or "geometry", {
+                "cmd": "pipeline",
+                "task_type": "cfd",
+                "case_dir": "foam",
+                "commands": [],
+                "cpus": [int(i) for i in settings.decompN],
+            })
+        task_id = bpy.context.scene.Compute.CFD.task.task_id
 
         geometry_objects = [obj for obj in bpy.context.visible_objects if not self._separate_stl(obj)]
         geometry = io.StringIO()
@@ -161,12 +119,10 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         geometry.seek(0)
         logger.info("Cast geometry to STL format")
 
-        response = GenericViewSet(
-            f'/api/task/{task_id}/file/foam/constant/triSurface/cfdGeom.stl/'
-        ).update(
-            None,
-            geometry.read().encode('utf8'),
-            raw=True
+        response = put_task_file(
+            task_id,
+            "foam/constant/triSurface/cfdGeom.stl",
+            geometry.read().encode("utf8"),
         )
 
         self.upload_separate_surfaces(context)
@@ -192,12 +148,10 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             asciiSTLExport.writeObjectsToFile(geometry, objects = [obj])
             geometry.seek(0)
             logger.info(" -- Cast refinement regions and cell sets to STL format")
-            response = GenericViewSet(
-                f'/api/task/{task_id}/file/foam/constant/triSurface/{name}.stl/'
-            ).update(
-                None,
-                geometry.read().encode('utf8'),
-                raw=True
+            response = put_task_file(
+                task_id,
+                f"foam/constant/triSurface/{name}.stl",
+                geometry.read().encode("utf8"),
             )
 
     def upload_setset(self, context):
@@ -213,207 +167,93 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             setset_str += f'cellSet {name} new surfaceToCell "constant/triSurface/{name}.stl" ((0 0 0)) true true false 0 0\n'
 
             logger.info(f" - Writing separate setSet file:\n\n {setset_str}")
-            response = GenericViewSet(
-                f'/api/task/{task_id}/file/foam/cellSets.setSet/'
-            ).update(
-                None,
-                setset_str.encode('utf8'),
-                raw=True
+            response = put_task_file(
+                task_id,
+                "foam/cellSets.setSet",
+                setset_str.encode("utf8"),
             )
 
     def write_mesh_files(self, context):
-        """ Upload the geometry and dispatch the task in one operation
-        """
+        """Upload geometry, then submit a run that writes the mesh dictionaries."""
         mesh_properties = bpy.context.scene.Compute.CFD.mesh
-        solver_properties = bpy.context.scene.Compute.CFD.solver
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        # Get or create an empty setup task
-        setup_task = get_or_create_task(
-            project_id, 'setup', task_id,
-        )
-
-        # Get or create the mesh setup task as a child
-        setup_mesh_task = get_or_create_task(
-            project_id, 'setup mesh', setup_task['uid']
-        )
-
-        # Write the mesh files
-        setup_mesh_task = GenericViewSet(
-            f'/api/project/{project_id}/task/'
-        ).update(
-            setup_mesh_task['uid'],
-        {
-            'status': "pending",
-            'config': {
-                'task_type': 'magpy',
-                'cmd': 'cfd.io.tasks.write_mesh',
-                'base_mesh': mesh_properties.domain_json(),
-                'snappyhex_mesh': mesh_properties.snappy_json()
-            }
+        task = launch_cfd_task("setup mesh", {
+            "cmd": "write_mesh",
+            "case_dir": "foam",
+            "base_mesh": mesh_properties.domain_json(),
+            "snappyhex_mesh": mesh_properties.snappy_json(),
         })
-
-        return setup_mesh_task
+        self.upload_geometry(context)
+        return task
 
     def write_solver_files(self, context):
         solver_properties = bpy.context.scene.Compute.CFD.solver
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        # Get or create an empty setup task
-        setup_task = get_or_create_task(
-            project_id, 'setup', task_id
-        )
-
-        # Get or create the mesh setup task as a child
-        setup_solution_task = get_or_create_task(
-            project_id, 'setup solution', setup_task['uid']
-        )
-
-        # the action to create the CFD files
-        setup_solution_task = GenericViewSet(
-            f'/api/project/{project_id}/task/'
-        ).update(
-            setup_solution_task['uid'],
-            {
-                'status': "pending",
-                'config': {
-                    'task_type': 'magpy',
-                    'cmd': 'cfd.io.tasks.write_solution',
-                    'solution': solver_properties.to_json()
-                }
-            }
-        )
-
-        return setup_solution_task
-
+        return launch_cfd_task("setup solution", {
+            "cmd": "write_solution",
+            "case_dir": "foam",
+            "solution": solver_properties.to_json(),
+        })
 
     def run_mesh_pipeline(self, context):
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
         decompN = bpy.context.scene.Compute.CFD.task.decompN
-
-        # Get or create an empty setup task
-        setup_task = get_or_create_task(
-            project_id, 'setup', task_id
-        )
-
-        # Get or create the mesh task
-        mesh_task = get_or_create_task(
-            project_id, 'mesh', task_id, dependent_on=setup_task['uid']
-        )
-
         commands = [
-            'blockMesh',
+            "blockMesh",
             "snappyHexMesh -overwrite",
             "reconstructParMesh -constant -mergeTol 1e-6",
             "!checkMesh -writeSets vtk",
-            "foamToSurface -constant surfaceMesh.obj"
+            "foamToSurface -constant surfaceMesh.obj",
         ]
-
         cellset_objects = [obj for obj in bpy.context.visible_objects if obj.Compute.CFD.mesh.makeCellSet]
-        if len(cellset_objects) > 0:
+        if cellset_objects:
             commands.append("!setSet -batch zones.setSet")
 
-        # Get or create the mesh task
-        mesh_task = GenericViewSet(
-            f'/api/project/{project_id}/task/'
-        ).update(
-            mesh_task['uid'],
-            {
-                'status': "pending",
-                'config': {
-                    'task_type': 'cfd',
-                    'cmd': 'pipeline',
-                    'cpus': [i for i in decompN],
-                    'commands': commands
-                }
-            }
-        )
-
-        return mesh_task
+        task = launch_cfd_task("mesh", {
+            "task_type": "cfd",
+            "cmd": "pipeline",
+            "case_dir": "foam",
+            "cpus": [int(i) for i in decompN],
+            "commands": commands,
+        })
+        self.upload_geometry(context)
+        return task
 
     def run_solver(self, context):
         solver_properties = bpy.context.scene.Compute.CFD.solver
         control_properties = bpy.context.scene.Compute.CFD.control
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
         decompN = bpy.context.scene.Compute.CFD.task.decompN
-
-        # Get or create the mesh task
-        mesh_task = get_or_create_task(
-            project_id, 'mesh', task_id
-        )
-
-        # Get or create an empty setup task
-        solver_task = get_or_create_task(
-            project_id, 'solution', task_id, dependent_on=mesh_task['uid']
-        )
-
-        # Dispatch to the mesh task
-        solver_task = GenericViewSet(
-            f'/api/project/{project_id}/task/'
-        ).update(
-            solver_task['uid'],
-            {
-                'status': "pending",
-                'config': {
-                    'task_type': 'cfd',
-                    'cmd': 'pipeline',
-                    'commands': [
-                        solver_properties.name,
-                        "reconstructPar -noZero"
-                    ],
-                    'cpus': [i for i in decompN],
-                    'iterations': {
-                        'init': control_properties.endTime
-                    }
-                }
-            }
-        )
-
-        return solver_task
+        return launch_cfd_task("solution", {
+            "task_type": "cfd",
+            "cmd": "pipeline",
+            "case_dir": "foam",
+            "commands": [
+                solver_properties.name,
+                "reconstructPar -noZero",
+            ],
+            "cpus": [int(i) for i in decompN],
+            "iterations": {"init": control_properties.endTime},
+        })
 
     def run_wind_tunnel(self, context):
-        solver_properties = bpy.context.scene.Compute.CFD.solver
         mesh_properties = bpy.context.scene.Compute.CFD.mesh
         control_properties = bpy.context.scene.Compute.CFD.control
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
         decompN = bpy.context.scene.Compute.CFD.task.decompN
-
-        # Get or create the mesh task
-        mesh_task = get_or_create_task(
-            project_id, 'mesh', task_id
-        )
-
-        # Angles and increments
         n_angles = control_properties.n_angles
         incr = 360 / n_angles
-
-        # Get the details of the domain
-        # Note: these are optional - as these are also stored in the foam.config file on the server when the case is setup
         mesh_properties_json = mesh_properties.domain_json()
-        cell_dimensions = mesh_properties_json['cell_size']
-        bb = mesh_properties_json['bounding_box']
-        bounding_box = [abs(bb['max'][i] - bb['min'][i]) for i in range(3)]
-
-        # Get or create an empty setup task
-        solver_task = get_or_create_task(
-            project_id, 'VirtualWindTunnel', task_id,
-            dependent_on=mesh_task['uid'],
-            config = {
-                'task_type': 'cfd',
-                'cmd': 'wind_tunnel',
-                'case_dir': "foam",
-                'commands': [i * incr for i in range(n_angles)],
-                'cpus': [i for i in decompN],
-                'cell_dimensions': {"x": cell_dimensions, "y": cell_dimensions, "z": cell_dimensions},
-                'bounding_box': {"x": bounding_box[0], "y": bounding_box[1], "z": bounding_box[2]},
-                'iterations': {
-                    'init': control_properties.endTime,
-                    'run': control_properties.iters_n or control_properties.endTime
-                }
-            }
-        )
-
-        return solver_task
+        cell_dimensions = mesh_properties_json["cell_size"]
+        bb = mesh_properties_json["bounding_box"]
+        bounding_box = [abs(bb["max"][i] - bb["min"][i]) for i in range(3)]
+        return launch_cfd_task("VirtualWindTunnel", {
+            "cmd": "wind_tunnel",
+            "base_dir": ".",
+            "cpus": [int(i) for i in decompN],
+            "angles": [i * incr for i in range(n_angles)],
+            "cell_dimensions": {"x": cell_dimensions, "y": cell_dimensions, "z": cell_dimensions},
+            "bounding_box": {"x": bounding_box[0], "y": bounding_box[1], "z": bounding_box[2]},
+            "iterations": {
+                "init": control_properties.endTime,
+                "run": control_properties.iters_n or control_properties.endTime,
+            },
+        })
 
     def probe_vwt(self, context):
         solver_properties = bpy.context.scene.Compute.CFD.solver
@@ -430,121 +270,75 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         org_attrs = {key: getattr(postproc_properties, key) for key in attrs.keys()}
         [setattr(postproc_properties, key, value) for key, value in attrs.items()]
 
-        self.probe_selected(dependent_on="VirtualWindTunnel")
+        self.probe_selected(context)
 
         # Set the original values again
         [setattr(postproc_properties, key, value) for key, value in org_attrs.items()]
 
-    def upload_epw(self, context):
+    def upload_epw(self, context=None):
         control_properties = bpy.context.scene.Compute.CFD.control
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
+        task_id = bpy.context.scene.Compute.CFD.task.task_id
 
         epw_file = bpy.path.abspath(control_properties.epw_file)
         epwName = os.path.basename(epw_file)
         weather_file_path = f"weather/{epwName}"
 
-        with open(epw_file, "rb") as f:
+        with open(epw_file, "rb") as handle:
             logger.info(f"Uploading file {epw_file}")
-            response = upload_task_file(task_id, weather_file_path, f.read())
+            put_task_file(task_id, weather_file_path, handle.read())
 
         return weather_file_path
 
     def run_wind_thresholds(self, context):
-        solver_properties = bpy.context.scene.Compute.CFD.solver
         control_properties = bpy.context.scene.Compute.CFD.control
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        # Get or create an empty setup task
-        sub_task = get_or_create_task(
-            project_id, 'WindThreshold', task_id, dependent_on=self.task_name_to_uid("probe")
-        )
-
-        # Upload the epw file
-        weather_file_path = self.upload_epw()
-
-        config = {
-            'task_type': 'cfd',
-            'cmd': 'run_wind_thresholds',
-            'case_dir': "VWT/",
-            "epw_file": weather_file_path,
+        epw_name = os.path.basename(bpy.path.abspath(control_properties.epw_file))
+        task = launch_cfd_task("WindThreshold", {
+            "cmd": "run_wind_thresholds",
+            "base_dir": ".",
+            "case_dir": "VWT",
+            "epw_file": f"weather/{epw_name}",
             "north_angle": control_properties.north_angle,
-            'patches': [obj.name for obj in bpy.context.selected_objects if obj.type == "MESH"],
-            'thresholds': json.loads(control_properties.thresholds),
-            'set_foam_patch_fields': False,
-            'cpus': [control_properties.threshold_cpus, 1, 1],
-        }
+            "patches": [obj.name for obj in bpy.context.selected_objects if obj.type == "MESH"],
+            "set_foam_patch_fields": False,
+            "cpus": [control_properties.threshold_cpus, 1, 1],
+        })
+        self.upload_epw()
+        return task
 
-        # the action to create the CFD files
-        threshold_task = GenericViewSet(
-            f'/api/project/{project_id}/task/'
-        ).update(
-            sub_task['uid'],
-            {
-                'status': "pending",
-                'config': config
-            }
-        )
-
-        return threshold_task
+    def _root_files(self):
+        task_id = bpy.context.scene.Compute.CFD.task.task_id
+        return list_task_files(task_id), task_id
 
     def clean_processor_dirs(self, context, path_prefix="foam"):
-        solver_properties = bpy.context.scene.Compute.CFD.solver
-        control_properties = bpy.context.scene.Compute.CFD.control
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        # Get the file list
-        files = GenericViewSet(
-            f'/api/task/{task_id}/file/'
-        ).list()
-
-        # Get the processor folder paths using regex
+        files, task_id = self._root_files()
         processor_paths = set()
         for _file in files:
-            processors = re.findall(f'{path_prefix}/processor[0-9]*/', _file.get("file"))
-            processor_paths = processor_paths.union(set(processors))
-        logger.info(f"Got processor folder paths: {processor_paths}")
-
-        # Delete each of the paths
+            name = _file.get("file") or ""
+            processor_paths.update(re.findall(f'{path_prefix}/processor[0-9]*/', name))
+            if re.match(r'processor[0-9]*$', name):
+                processor_paths.add(name)
+        logger.info(f"Got processor paths at the task root: {processor_paths}")
         for path in processor_paths:
-            response = GenericViewSet(
-                f'/api/task/{task_id}/file/'
-            ).delete(path)
+            if files and next((item for item in files if item.get("file") == path), {}).get("kind") == "dir":
+                logger.info(f"Skipping directory {path}. The file API deletes files.")
+                continue
+            delete_task_file(task_id, path)
             logger.info(f"Deleted processor path: {path}")
-            time.sleep(0.05)     # Sleep for a bit to avoid throttling
+            time.sleep(0.05)
 
     def clean_mesh_files(self, context, path_prefix="foam/constant"):
-        solver_properties = bpy.context.scene.Compute.CFD.solver
-        control_properties = bpy.context.scene.Compute.CFD.control
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        # Get the file list
-        files = GenericViewSet(
-            f'/api/task/{task_id}/file/'
-        ).list()
-
-        # Get the processor folder paths using regex
+        files, task_id = self._root_files()
         mesh_files = set()
         for _file in files:
-            paths = re.findall(f'{path_prefix}/polyMesh/.*', _file.get("file"))
-            paths = [i for i in paths if not i.endswith('blockMeshDict')]
-            mesh_files = mesh_files.union(set(paths))
-
-        # Get the first level files and folders
-        for _path in list(mesh_files):
-            folder_path = re.findall(".*/polyMesh/.*/", _path)
-            if folder_path:
-                mesh_files.remove(_path)
-                mesh_files = mesh_files.union(set(folder_path))
-
-        logger.info(f"Got mesh file and folder paths: {mesh_files}")
-
-        # Delete each of the paths
+            name = _file.get("file") or ""
+            paths = re.findall(f'{path_prefix}/polyMesh/.*', name)
+            paths = [i for i in paths if not i.endswith("blockMeshDict")]
+            mesh_files.update(paths)
+        logger.info(f"Got mesh file paths: {mesh_files}")
         for path in mesh_files:
-            response = GenericViewSet(
-                f'/api/task/{task_id}/file/'
-            ).delete(path)
+            delete_task_file(task_id, path)
             logger.info(f"Deleted mesh file path: {path}")
-            time.sleep(0.05)     # Sleep for a bit to avoid throttling
+            time.sleep(0.05)
 
     def upload_probe_points(self, context):
         control_properties = bpy.context.scene.Compute.CFD.control
@@ -554,73 +348,41 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         probe_sets = get_sets_from_selected()
         caseDir = postproc_properties.task_case_dir
 
+        response = None
         for probe_set in probe_sets:
             name = probe_set.get("name")
             points = probe_set.get("points")
 
             logger.info(f"Uploading probes from set {name} to the server")
 
-            response = upload_task_file(
+            response = put_task_file(
                 task_id,
                 f"{caseDir}/{name}.pts",
-                points_to_bytes(points)
+                points_to_bytes(points),
             )
 
         return response
 
-    def task_name_to_uid(self, context, task_name):
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-        return get_or_create_task(
-            project_id, task_name, task_id
-        )['uid']
-
     def probe_selected(self, context, dependent_on=None):
-        solver_properties = bpy.context.scene.Compute.CFD.solver
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        task_kwargs = {"dependent_on": self.task_name_to_uid(dependent_on)} if dependent_on else {}
-
-        # Get or create an empty setup task
-        sub_task = get_or_create_task(
-            project_id, 'probe', task_id, **task_kwargs
-        )
-
-        # Upload points/mesh files
         sample_sets = [get_sample_files_set(s) for s in get_sets_from_selected()]
-        self.upload_probe_points()
-
-        fields = [i.strip() for i in postproc_properties.probe_fields.split(',')]
-
-        config = {
-            'task_type': 'cfd',
+        fields = [i.strip() for i in postproc_properties.probe_fields.split(",") if i.strip()]
+        task = launch_cfd_task("probe", {
+            "task_type": "cfd",
             "cmd": "pipeline",
-            "case_dir": f"{postproc_properties.task_case_dir}/",
+            "case_dir": postproc_properties.task_case_dir,
             "cpus": [8, 1, 1],
             "commands": [
                 "write_sample_set",
-                "!postProcess -func internalCloud"
+                "!postProcess -func internalCloud",
             ],
             "fields": fields,
-            "sets": sample_sets
-        }
-
-        # the action to create the CFD files
-        setup_task = GenericViewSet(
-            f'/api/project/{project_id}/task/'
-        ).update(
-            sub_task['uid'],
-            {
-                'status': "pending",
-                'config': config
-            }
-        )
-
-        # Start polling for the probe results
+            "sets": sample_sets,
+        })
+        self.upload_probe_points(context)
         if postproc_properties.auto_load_probes:
-            self.load_probes()
-
-        return setup_task
+            self.load_probes(context)
+        return task
 
     def rescale_selected(self, context):
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
@@ -641,8 +403,7 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
         (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
 
-        base_url = f"/api/task/{task_id}/file"
-        file_url = f"{base_url}/{filename}/"
+        file_url = f"/v1/task/{task_id}/file/{filename.strip('/')}"
 
         logger.info(f"Requests async download of file from: {file_url}")
         fetch_async(
@@ -650,7 +411,6 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             callback=handle_probe_data,
             callback_kwargs={"scale": [postproc_properties.probe_min_range, postproc_properties.probe_max_range]},
             timeout=600,
-            query_params={'download': 'true'}
         )
         #test_async(url=file_url, callback=handle_probe_data)
 
@@ -660,9 +420,9 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
 
         # We should first check the VWT folder and get all of the angles that are available
         logger.info(f"Getting file list for task: {task_id}")
-        all_files = GenericViewSet(f'/api/task/{task_id}/file/').list()
+        all_files = list_task_files(task_id)
 
-        # Filter just the files we want
+        # The gateway lists the task root. Nested probe files are requested by path.
         prefix = f"{postproc_properties.task_case_dir}/postProcessing/internalCloud/"
         filenames = [f.get("file") for f in all_files if f.get("file").startswith(prefix)]
         #filenames = filenames[:1] # for debugging only
@@ -677,8 +437,7 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
         (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
 
-        base_url = f"/api/task/{task_id}/file"
-        file_url = f"{base_url}/{filename}/"
+        file_url = f"/v1/task/{task_id}/file/{filename.strip('/')}"
 
         logger.info(f"Requests async download of file from: {file_url}")
         fetch_async(
@@ -686,7 +445,6 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             callback=handle_result_matrix_data,
             callback_kwargs={"scale": [postproc_properties.probe_min_range, postproc_properties.probe_max_range]},
             timeout=600,
-            query_params={'download': 'true'}
         )
         #test_async(url=file_url, callback=handle_probe_data)
 
@@ -696,16 +454,16 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
 
         # We should first check the VWT folder and get all of the angles that are available
         logger.info(f"Getting file list for task: {task_id}")
-        all_files = GenericViewSet(f'/api/task/{task_id}/file/').list()
+        all_files = list_task_files(task_id)
 
         # Look at the 0 folder to get the fields
         prefix = f"{postproc_properties.matrix_result_case_dir}/0/"
-        field_filenames = set([f.get("file") for f in all_files if f.get("file").startswith(prefix)])
+        field_filenames = set([f.get("file") for f in all_files if (f.get("file") or "").startswith(prefix)])
         fields = [i.split("/")[-1] for i in field_filenames]
         logger.info(f"Got fields: {fields} from files in 0 folder: {field_filenames}")
 
         # Filter just the files we want
-        _regex = f"{postproc_properties.matrix_result_case_dir}/[^/]*\.({'|'.join(fields)})"
+        _regex = f"{postproc_properties.matrix_result_case_dir}/[^/]*\\.({'|'.join(fields)})"
         filenames = [f.get("file") for f in all_files if re.match(_regex, f.get("file"))]
         #filenames = filenames[:1] # for debugging only
         logger.info(f"Getting result matrix: {filenames}")
@@ -714,49 +472,17 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             self.load_field_result_matrix(context, filename=filename)
 
     def clean_task(self, context):
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        # Get the file list
-        files = GenericViewSet(
-            f'/api/task/{task_id}/file/'
-        ).list()
-
-        # Get the root folders
-        root_paths = set([f.get('file').split('/')[0] for f in files if "/" in f.get('file', "")])
-        root_paths = root_paths.difference(['logs'])
-
-        logger.info(f"Got mesh file and folder paths: {root_paths}")
-        to_json(list(root_paths), log=True)
-
-        # Get the list of sub-tasks to the main task
-        tasks  = GenericViewSet(
-            f"/api/project/{project_id}/task/"
-        ).list(
-            query_params = {
-                "parent__pk": task_id
-            }
-        )
-        logger.info(f"Got {len(tasks)} sub-tasks for project {project_id}, task {task_id} to delete")
-        to_json([i.get('uid') for i in tasks], log=True)
-        #to_json(tasks, log=True)
-
-
-        # Delete each of the paths
-        for path in root_paths:
-            response = GenericViewSet(
-                f"/api/task/{task_id}/file/"
-            ).delete(path)
-            logger.info(f"Deleting root path: {path}")
-            time.sleep(0.2)     # Sleep for a bit to avoid throttling
-
-        # Delete the tasks
-        for task in tasks:
-            _id = task.get("uid")
-            response = GenericViewSet(
-                f"/api/task/"
-            ).delete(_id)
-            logger.info(f"Deleting task: {_id}")
-            time.sleep(0.2)     # Sleep for a bit to avoid throttling
+        project_id = bpy.context.scene.Compute.CFD.task.project_id
+        task_id = bpy.context.scene.Compute.CFD.task.task_id
+        files = list_task_files(task_id)
+        root_files = [item for item in files if item.get("file") and item.get("file") != "logs" and item.get("kind") != "dir"]
+        logger.info(f"Deleting {len(root_files)} root files on task {task_id}")
+        to_json([item.get("file") for item in root_files], log=True)
+        for item in root_files:
+            delete_task_file(task_id, item["file"])
+            time.sleep(0.05)
+        tasks = list_project_tasks(project_id) if project_id else []
+        logger.info(f"Project {project_id} has {len(tasks)} tasks. Leaving them in place.")
 
 
 bpy.utils.register_class(SCENE_OT_cfdOperators)
@@ -900,11 +626,5 @@ def points_to_bytes(points):
     return json.dumps({"file": points}, indent=4).encode("utf8")
 
 
-def upload_task_file(task_id, path, bytes):
-    return GenericViewSet(
-        f'/api/task/{task_id}/file/{path}'
-    ).update(
-        None,
-        bytes,
-        raw=True
-    )
+def upload_task_file(task_id, path, payload):
+    return put_task_file(task_id, path, payload)

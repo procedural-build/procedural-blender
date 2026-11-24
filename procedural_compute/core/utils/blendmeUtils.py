@@ -84,11 +84,13 @@ def getObjectAreaAndCentroid(obj):
     Cent = [0.0, 0.0, 0.0]
     tArea = 0.0         # Total surface area (calculated from tris)
 
-    me = obj.to_mesh(bpy.context.scene, False, "PREVIEW")
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(depsgraph)
+    me = evaluated.to_mesh()
     me.transform(obj.matrix_world)
 
-    for face in me.faces:
-        fv = faceValues(face, me)
+    for face in me.polygons:
+        fv = [me.vertices[index].co for index in face.vertices]
         tris = faceToTriangles(fv)
         for t in tris:
             for i in range(3):
@@ -102,4 +104,5 @@ def getObjectAreaAndCentroid(obj):
     for s in range(len(Cent)):
         Cent[s] = Cent[s] / tArea
 
+    evaluated.to_mesh_clear()
     return tArea, Cent

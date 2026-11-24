@@ -151,9 +151,9 @@ class SCENE_OT_selectObjects(bpy.types.Operator):
             for ob in sc.objects:
                 if ob.type == 'MESH':
                     if len(ob.data.polygons) == 0:
-                        ob.select = True
+                        ob.select_set(True)
                     else:
-                        ob.select = False
+                        ob.select_set(False)
         return {'FINISHED'}
 
     def invoke(self, context, event):

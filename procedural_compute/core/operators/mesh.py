@@ -47,7 +47,7 @@ class addNorthMarker(bpy.types.Operator):
         bpy.ops.object.mode_set(mode = 'OBJECT')
         # Set the rotation to site rotation
         #o = bpy.context.object
-        o.rotation_euler[2] = -1.0 * sc.Site.northAxis
+        o.rotation_euler[2] = -1.0 * sc.Compute.site.northAxis
         return{'FINISHED'}
 
 
@@ -75,10 +75,10 @@ class cursorToIntersection(bpy.types.Operator):
         if len(selectedEdges) == 2:
             # Get the line intersection of the two edges
             Pints = intersect_line_line(
-                M * o.data.vertices[selectedEdges[0].vertices[0]].co,
-                M * o.data.vertices[selectedEdges[0].vertices[1]].co,
-                M * o.data.vertices[selectedEdges[1].vertices[0]].co,
-                M * o.data.vertices[selectedEdges[1].vertices[1]].co
+                M @ o.data.vertices[selectedEdges[0].vertices[0]].co,
+                M @ o.data.vertices[selectedEdges[0].vertices[1]].co,
+                M @ o.data.vertices[selectedEdges[1].vertices[0]].co,
+                M @ o.data.vertices[selectedEdges[1].vertices[1]].co
             )
 
             if Pints is None:
@@ -86,7 +86,7 @@ class cursorToIntersection(bpy.types.Operator):
                 bpy.ops.object.mode_set(mode='EDIT')
                 return{'FINISHED'}
 
-            bpy.context.scene.cursor_location = (Pints[0] + Pints[1]) / 2.0
+            bpy.context.scene.cursor.location = (Pints[0] + Pints[1]) / 2.0
             bpy.ops.object.mode_set(mode='EDIT')
             return{'FINISHED'}
 
@@ -121,9 +121,9 @@ class cursorToIntersection(bpy.types.Operator):
                 bpy.ops.object.mode_set(mode='EDIT')
                 return{'FINISHED'}
             Pint = intersect_ray_tri(
-                M * o.data.vertices[triVerts[0]].co,
-                M * o.data.vertices[triVerts[1]].co,
-                M * o.data.vertices[triVerts[2]].co,
+                M @ o.data.vertices[triVerts[0]].co,
+                M @ o.data.vertices[triVerts[1]].co,
+                M @ o.data.vertices[triVerts[2]].co,
                 rayDirection, rayOrigin
             )
             if Pint is None:
@@ -131,7 +131,7 @@ class cursorToIntersection(bpy.types.Operator):
                 bpy.ops.object.mode_set(mode='EDIT')
                 return{'FINISHED'}
 
-            bpy.context.scene.cursor_location = Pint
+            bpy.context.scene.cursor.location = Pint
 
         bpy.ops.object.mode_set(mode='EDIT')
         return{'FINISHED'}
@@ -164,7 +164,7 @@ class SCENE_OT_explodePolygons(bpy.types.Operator):
                 continue
             if len(o.data.polygons) == 0:
                 continue
-            sc.objects.active = o
+            context.view_layer.objects.active = o
             # Deselect all faces
             bpy.ops.object.mode_set(mode = 'EDIT')
             bpy.ops.mesh.select_all(action='DESELECT')
@@ -271,7 +271,7 @@ class SCENE_OT_explodeLinkedFlatFaces(bpy.types.Operator):
                 continue
             if len(o.data.polygons) == 0:
                 continue
-            sc.objects.active = o
+            context.view_layer.objects.active = o
             # Deselect all faces
             bpy.ops.object.mode_set(mode = 'EDIT')
             bpy.ops.mesh.select_all(action='DESELECT')
@@ -321,7 +321,7 @@ class removeDoublesInSelected(bpy.types.Operator):
     def execute(self, context):
         sc = bpy.context.scene
         for o in bpy.context.selected_objects:
-            sc.objects.active = o
+            context.view_layer.objects.active = o
             bpy.ops.object.mode_set(mode='EDIT')
             bpy.ops.mesh.select_all(action='SELECT')
             bpy.ops.mesh.remove_doubles()

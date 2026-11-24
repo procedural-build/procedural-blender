@@ -67,8 +67,8 @@ class SCENE_OT_writeYearRays(bpy.types.Operator):
                 nFrames = 0
                 for frame in range(1, (24*b.solarDT)+1):
                     (hour, minute) = frameToTime(frame)
-                    (az,el) = Solar_Pos(sc.Site.longitude, sc.Site.latitude, sc.Site.timezone, month, day, hour, minute)
-                    az = az + degrees(sc.Site.northAxis)
+                    (az,el) = Solar_Pos(sc.Compute.site.longitude, sc.Compute.site.latitude, sc.Compute.site.timezone, month, day, hour, minute)
+                    az = az + degrees(sc.Compute.site.northAxis)
                     if el <= 0.1:
                         x=0.0;y=0.0;z=-1.0;
                     elif el >= 89.9:

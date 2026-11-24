@@ -20,8 +20,8 @@ class RadianceSky(ExportBase):
     def export(self, hour, minute, name):
         sc = bpy.context.scene
         b = sc.ODS_SUN
-        (az,el) = Solar_Pos(sc.Site.longitude, sc.Site.latitude, sc.Site.timezone, b.month, b.day, hour, minute)
-        az = az + degrees(sc.Site.northAxis)
+        (az,el) = Solar_Pos(sc.Compute.site.longitude, sc.Compute.site.latitude, sc.Compute.site.timezone, b.month, b.day, hour, minute)
+        az = az + degrees(sc.Compute.site.northAxis)
         text = "!gensky -ang %.3f %.3f "%(el, az+180.0)
 
         text += " %s -g 0.2 -t 1.7\n"%(sc.RAD.skytype)

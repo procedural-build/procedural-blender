@@ -14,8 +14,8 @@ bl_info = {
     "name": "Procedural Compute Client",
     "description": "Blender Client for interation with Procedural.build's vertically integrated set of APIs for advanced AEC sustainability",
     "author": "Procedural.build",
-    "blender": (3, 0, 0),
-    "wiki_url": "https://compute.procedural.build",
+    "blender": (5, 3, 0),
+    "doc_url": "https://compute.procedural.build",
     "category": "Object",
 }
 

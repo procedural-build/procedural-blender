@@ -37,7 +37,6 @@ class SCENE_PROPS_COMPUTE_CORE_SITE(bpy.types.PropertyGroup):
     elevation: bpy.props.FloatProperty(name="Elevation", step=1, precision=2, description="Site Elevation")
 
     def draw_menu(self, layout):
-        sc = context.scene
         # General site settings
         layout.row().prop(self, "buildingName")
         layout.row().prop(self, "location")

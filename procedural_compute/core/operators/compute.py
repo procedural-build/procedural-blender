@@ -7,8 +7,8 @@
 ###########################################################
 
 
-from procedural_compute.core.utils.compute.view import GenericViewSet
-from procedural_compute.core.utils.compute.auth import USER, User
+from procedural_compute.core.utils.compute.view import sync_project_and_task
+from procedural_compute.core.utils.compute.auth import USER
 from procedural_compute.core.utils.secrets import secure_login
 import bpy
 import os
@@ -55,83 +55,23 @@ class SCENE_OT_COMPUTE_CORE(bpy.types.Operator):
         """ """
         _settings = bpy.context.scene.Compute.auth
         logger.info(f"REFRESHING USER TOKEN: {USER[0].token}")
+        USER[0].company_id = _settings.company_id
         USER[0].refresh_token()
         _settings.access_token = USER[0].token
-        _settings.expire_time = "%.02f" % (USER[0].token_exp_time)
+        exp_time = USER[0].token_exp_time
+        _settings.expire_time = "" if exp_time is None else "%.02f" % exp_time
 
     def get_or_create_project_and_task(self):
         _settings = bpy.context.scene.Compute.task
-        project_name = _settings.project_name.strip()
-        project_number = _settings.project_number
-        task_name = _settings.task_name.strip()
-
-        # Get the list of projects
-        if not project_number:
-            project_list = GenericViewSet('/api/project/').list()
-            project_number = len(project_list) or 1
-
-        # Get or create the project
-        project = GenericViewSet('/api/project/').get_or_create(
-            {'name': project_name},
-            create_params={'number': project_number or None},
-            create=True
-        )
-        if project:
-            _settings.project_name = project.get('name')
-            _settings.project_number = str(project.get('number')) or ""
-            _settings.project_id = project.get('uid')
-            _settings.project_data = json.dumps(project)
-
-        # We won't get here unless the getting of project succeded
-        task = GenericViewSet(f"/api/project/{project['uid']}/task/").get_or_create(
-            {'name': task_name},
-            create_params={
-                'config': {
-                    'case_dir': 'foam',
-                    'task_type': 'parent'
-                }
-            },
-            create=True
-        )
-        if task:
-            _settings.task_name = task.get('name')
-            _settings.task_id = task.get('uid')
-            _settings.task_data = json.dumps(task)
-
-        return {
-            'project': project,
-            'task': task
-        }
-
-    def get_or_create_task(self, project_id, name, parent_task_id, dependent_on=None, config=None):
-        query_params = {
-            'name': name,
-            'parent': parent_task_id,
-        }
-        if dependent_on is not None:
-            query_params.update({'dependent_on': dependent_on})
-
-        if not config:
-            config = {'task_type': 'empty'}
-
-        action_task = GenericViewSet(
-            f'/api/project/{project_id}/task/'
-        ).get_or_create(
-            query_params,
-            {
-                'config': config
-            },
-            create=True
-        )
-        return action_task
+        return sync_project_and_task(_settings)
 
     def open_in_browser(self):
+        auth = bpy.context.scene.Compute.auth
         _settings = bpy.context.scene.Compute.task
-        project_id = _settings.project_id
+        host = auth.host.rstrip("/")
         task_id = _settings.task_id
-        bpy.ops.wm.url_open(
-            url=f"https://compute.procedural.build/project/{project_id}/task/"
-        )
+        url = f"{host}/v1/task/{task_id}" if task_id else f"{host}/v1/project"
+        bpy.ops.wm.url_open(url=url)
 
 
 bpy.utils.register_class(SCENE_OT_COMPUTE_CORE)

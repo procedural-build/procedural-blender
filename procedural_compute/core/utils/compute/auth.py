@@ -1,54 +1,87 @@
-"""
-Utilities for API Access.  Specifically a User class which gets or refreshes the
-access token and
+"""Accounts login and authenticated calls to the compute gateway.
+
+Login is ``POST /api/session/login`` on auth-accounts-service. The access
+token is a bearer token. The refresh token comes back as the ``acct_refresh``
+cookie and is sent to ``GET /api/session`` with ``X-Auth-Client: 1``.
+
+Gateway calls send ``Authorization: Bearer`` and ``X-Company-Id``.
 """
 
 from urllib import request as Req
 from urllib.error import HTTPError
-from urllib.parse import urlencode
-import requests
-from datetime import datetime
+from urllib.parse import quote, unquote, urlencode
 import base64
 import json
 import logging
-import ssl
+from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
-# Disable SSL verification - TO FIX THIS
-ssl_context = ssl._create_unverified_context()
+_ACCOUNTS_PREFIXES = ("/api/session", "/api/me", "/api/companies", "/api/login")
 
-# Common function for pretty-print JSON data
+
 def printJSON(pyObj):
     json_str = json.dumps(pyObj, indent=4)
     logger.info(json_str)
     return json_str
 
+
 def data_to_dict(data):
     try:
         return json.loads(data)
-    except:
+    except Exception:
         pass
 
     try:
         return data.decode() if type(data) == bytes else data
-    except:
+    except Exception:
         pass
 
     return data
 
-# Store each user in a class with their access token and a method
-# "request" to GET, POST, PUT, DELETE to the API urls
+
+def _strip_slash(url):
+    return url[:-1] if url.endswith("/") else url
+
+
+def _error_message(raw):
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+    detail = body.get("detail", body) if isinstance(body, dict) else body
+    if isinstance(detail, (dict, list)):
+        return json.dumps(detail)
+    return str(detail)
+
+
+def _cookie(response, name):
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return ""
+    prefix = name + "="
+    for raw in headers.get_all("Set-Cookie") or []:
+        part = raw.split(";", 1)[0].strip()
+        if part.startswith(prefix):
+            value = part[len(prefix):]
+            if len(value) >= 2 and value[0] == value[-1] == '"':
+                value = value[1:-1]
+            return unquote(value)
+    return ""
+
+
 class User():
 
-    content_header = {"content-type": "application/json"}
-
-    def __init__(self, username, password, host="https://compute.procedural.build"):
-        self.host_url = host[:-1] if host[-1] == "/" else host
-        self.username   = username
-        self.password   = password
-        self._access_token   = ""
-        self._refresh_token  = ""
+    def __init__(self, username, password, host="http://localhost:8000",
+                 accounts_host="http://localhost:8090", company_id=""):
+        self.host_url = _strip_slash(host or "")
+        self.accounts_url = _strip_slash(accounts_host or "")
+        self.username = username
+        self.password = password
+        self.company_id = str(company_id or "")
+        self.memberships = []
+        self._access_token = ""
+        self._refresh_token = ""
         self.request_log = []
 
     @property
@@ -57,170 +90,202 @@ class User():
 
     @property
     def jwt_payload(self):
-        """ Get the payload from the JWT
-        """
-        if not self._access_token:
+        parts = self._access_token.split(".")
+        if len(parts) < 2:
             return None
-        payload_bytes = self._access_token.split('.')[1].encode('utf8')
+        payload_bytes = parts[1].encode("utf8")
         missing_padding = len(payload_bytes) % 4
         if missing_padding:
-            payload_bytes += b'=' * (4 - missing_padding)
-        payload = json.loads(base64.b64decode(payload_bytes))
-        return payload
+            payload_bytes += b"=" * (4 - missing_padding)
+        try:
+            return json.loads(base64.b64decode(payload_bytes))
+        except Exception:
+            return None
 
     @property
     def token_exp_time(self):
-        """ Seconds remaining until token expiry
-        """
+        """Seconds remaining until the access token expires, or None."""
         payload = self.jwt_payload
-        if payload is None:
+        if not payload:
             return None
-        exp_timestamp = payload.get('exp', None)
+        exp_timestamp = payload.get("exp")
         if not exp_timestamp:
-            raise Exception('Could not get expiry timestamp from JWT token')
-        now = datetime.utcnow()
-        expiry = datetime.utcfromtimestamp(exp_timestamp)
-        return (expiry - now).total_seconds()
-
-    def headers(self, extra_headers={}):
-        header = self.content_header.copy()
-        if self.token:
-            header.update({'Authorization': 'JWT %s'%(self.token)})
-        if extra_headers:
-            header.update(extra_headers)
-        return header
+            return None
+        expiry = datetime.fromtimestamp(exp_timestamp, tz=timezone.utc)
+        return (expiry - datetime.now(timezone.utc)).total_seconds()
 
     def clear_tokens(self):
         self._access_token = ""
         self._refresh_token = ""
 
-    def get_token(self):
-        self.clear_tokens()
-        response_dict = self.request('POST', '/auth-jwt/get/', {'username': self.username, 'password': self.password})
-        self._access_token = response_dict.get('access', None)
-        self._refresh_token = response_dict.get('refresh', None)
-        for token_type in ['access', 'refresh']:
-            if response_dict.get(token_type, None) is None:
-                raise Exception("Error getting token: %s", self.printJSON(response_dict))
-        logger.info(f"Got new token. Will expire in: {self.token_exp_time}")
-        return self.token
+    def _is_accounts_path(self, url):
+        return url.startswith(_ACCOUNTS_PREFIXES)
 
-    def refresh_token(self, time_remaining = 20):
-        # Check that we have a refresh token first
-        if not self._refresh_token:
+    def _full_url(self, url, query_params):
+        if url.startswith("http://") or url.startswith("https://"):
+            full = url
+        elif self._is_accounts_path(url):
+            full = self.accounts_url + url
+        else:
+            full = self.host_url + url
+        if query_params:
+            full = "%s?%s" % (full, urlencode(query_params))
+        return full
+
+    def _headers(self, url, extra_headers, raw, include_auth):
+        headers = {"Accept": "application/json"}
+        if raw:
+            headers["Content-Type"] = "application/octet-stream"
+        elif extra_headers is None or "Content-Type" not in extra_headers and "content-type" not in extra_headers:
+            headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
+        if include_auth and self.token and "Authorization" not in headers:
+            headers["Authorization"] = "Bearer %s" % self.token
+        gateway = not self._is_accounts_path(url)
+        if gateway and include_auth:
+            if not self.company_id:
+                raise Exception("Set a company id before calling the compute API")
+            headers["X-Company-Id"] = self.company_id
+        return headers
+
+    def _read_body(self, response):
+        content = response.read()
+        if not content:
             return None
-        # Check if the current access token is valid
-        exp_time = self.token_exp_time
-        if exp_time and exp_time > time_remaining:
-            #logger.info(f"No refresh required. Token will expire in {exp_time}")
-            return self.token
-        # Do the refresh
-        response_dict = self.request('POST', '/auth-jwt/refresh/', {'refresh': self._refresh_token})
-        self._access_token = response_dict['access']
-        logger.info(f"Refreshed token. Will expire in {self.token_exp_time}")
-        return self.token
-
-    def verify_token(self):
-        response_dict = self.request('POST', '/auth-jwt/verify/', {'token': self.token})
-        self._access_token = response_dict['access']
-        return self.token
-
-    def get_full_url(self, url, query_params):
-        # Append query parameters to the url
-        url = self.host_url + url
-        url_params = urlencode(query_params) if query_params else None
-        return '%s?%s'%(url, url_params) if url_params else url
-
-    def decode_response(self):
-        """ Try to parse the response as JSON, otherwise just return the raw response
-        """
-        decoded_response = self.last_response
-        content = ""
         try:
-            content = self.last_response.read().decode('utf8')
-            decoded_response = json.loads(content)
-            return decoded_response
-        except (TypeError, json.JSONDecodeError):
-            # Attach the read content onto the response object (for future use)
-            decoded_response.read_content = content
-            return decoded_response
-        # Should not get here
-        return decoded_response
+            return json.loads(content.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            try:
+                response.read_content = content.decode("utf-8")
+            except UnicodeDecodeError:
+                response.read_content = content
+            return response
 
-    def show_log(self, n=1, ids=[], methods=["POST", "PUT", "PATCH"]):
-        methods = set(methods)
-        ids = set(ids)
-
-        def _include(i):
-            return (i.get("method") in methods) and (i.get('id') in ids if ids else True)
-
-        _requests = [i for i in self.request_log if _include(i)]
-        _requests = _requests[-1*n:] if len(_requests) >= n else _requests
-
-        printJSON(_requests)
-
-        return _requests
-
-    def request(self, method, url, data=None, query_params=None, extra_headers={}, raw=False):
-        # Check if the access token needs refreshing unless we are calling an auth-jwt endpoint
-        if not url.startswith('/auth-jwt/'):
-            self.refresh_token()
-
-        # Get the full url
-        url = self.get_full_url(url, query_params)
-
-        # Set the data that should be sent
-        if method in ['POST', 'PUT', 'PATCH'] and not raw:
-            # Send POST requst with JSON encoded data
-            data = json.dumps(data).encode('utf8')
-
-        _extra_headers = extra_headers.copy()
-        if raw and (not "content-type" in extra_headers):
-            logger.info("Setting raw body content-type to application/octet-stream")
-            _extra_headers.update({"content-type": "application/octet-stream"})
-
-        # Remove data from GET requests (otherwise urllib will conver this to a POST automatically)
+    def _send(self, method, url, data=None, query_params=None, extra_headers=None, raw=False, include_auth=True):
+        full_url = self._full_url(url, query_params)
+        headers = self._headers(url, extra_headers, raw, include_auth)
+        body = data
+        if method in ("POST", "PUT", "PATCH") and body is not None and not raw and not isinstance(body, (bytes, bytearray)):
+            body = json.dumps(body).encode("utf-8")
         if method == "GET":
-            data = None
+            body = None
 
-        # Get the headers to use
-        headers = self.headers(_extra_headers)
-
-        # Log the request data (for debugging later)
         _id = len(self.request_log) + 1
-        logger.info(f"Sending Request #{_id}: [{method}] {url}")  # {headers} {data}
+        logger.info("Sending Request #%s: [%s] %s" % (_id, method, full_url))
         self.request_log.append({
             "method": method,
-            "headers": headers,
+            "headers": {key: value for key, value in headers.items() if key.lower() != "authorization"},
             "id": _id,
-            "url": url,
-            "time": datetime.now().isoformat(),
-            "data": data_to_dict(data)
+            "url": full_url,
+            "time": datetime.now(timezone.utc).isoformat(),
+            "data": data_to_dict(body),
         })
 
-        # Get the actual request object
-        request = Req.Request(url, method=method, data=data, headers=headers)
-
+        request = Req.Request(full_url, method=method, data=body, headers=headers)
         try:
-            self.last_response = Req.urlopen(request, context=ssl_context)
+            self.last_response = Req.urlopen(request)
         except HTTPError as err:
-            msg = err.read().decode('utf8')
+            msg = _error_message(err.read().decode("utf-8", errors="replace"))
             logger.info(msg)
             self.last_response = None
-            raise Exception("Request failed due to: %s"%(msg))
+            raise Exception(msg)
+        return self._read_body(self.last_response)
 
-        return self.decode_response()
+    def get_token(self):
+        self.clear_tokens()
+        response = self._send(
+            "POST",
+            "/api/session/login",
+            {"username": self.username, "password": self.password},
+            include_auth=False,
+        )
+        if not isinstance(response, dict):
+            raise Exception("Login did not return a JSON session")
+        if response.get("challenge"):
+            raise Exception(
+                "Login needs another step (%s). Finish that on the accounts host, then try again."
+                % response.get("challenge")
+            )
+        access = response.get("access_token")
+        if not access:
+            raise Exception("Login did not return an access token: %s" % printJSON(response))
+        self._access_token = access
+        self._refresh_token = _cookie(self.last_response, "acct_refresh")
+        self.memberships = list(response.get("company_memberships") or [])
+        if not self.company_id and self.memberships:
+            self.company_id = str(self.memberships[0].get("company_id") or "")
+            if len(self.memberships) > 1:
+                logger.info("Several companies are available. Using %s. Change Company in the panel to switch." % self.company_id)
+        logger.info("Signed in. Token expires in %s seconds." % self.token_exp_time)
+        return self.token
+
+    def refresh_token(self, time_remaining=20):
+        if not self._refresh_token:
+            return self.token or None
+        exp_time = self.token_exp_time
+        if exp_time is None or exp_time > time_remaining:
+            return self.token
+        response = self._send(
+            "GET",
+            "/api/session",
+            extra_headers={
+                "X-Auth-Client": "1",
+                "Cookie": "acct_refresh=%s" % quote(self._refresh_token, safe=""),
+            },
+            include_auth=False,
+        )
+        if not isinstance(response, dict) or not response.get("access_token"):
+            raise Exception("Could not refresh the access token")
+        self._access_token = response["access_token"]
+        refreshed = _cookie(self.last_response, "acct_refresh")
+        if refreshed:
+            self._refresh_token = refreshed
+        self.memberships = list(response.get("company_memberships") or self.memberships)
+        logger.info("Refreshed token. Expires in %s seconds." % self.token_exp_time)
+        return self.token
+
+    def request(self, method, url, data=None, query_params=None, extra_headers=None, raw=False):
+        if not self._is_accounts_path(url):
+            self.refresh_token()
+        return self._send(
+            method,
+            url,
+            data=data,
+            query_params=query_params,
+            extra_headers=extra_headers,
+            raw=raw,
+            include_auth=True,
+        )
+
+    def show_log(self, n=1, ids=None, methods=None):
+        methods = set(methods or ["POST", "PUT", "PATCH"])
+        ids = set(ids or [])
+
+        def _include(item):
+            return (item.get("method") in methods) and (item.get("id") in ids if ids else True)
+
+        rows = [item for item in self.request_log if _include(item)]
+        rows = rows[-1 * n:] if len(rows) >= n else rows
+        printJSON(rows)
+        return rows
 
 
-USER = [User('', '')]
+USER = [User("", "")]
 
 
 def get_current_user():
     return USER[0]
 
 
-def login_user(username, password, host):
-    USER[0] = User(username, password, host = host)
-    logger.info(f"Getting token for user {username} from {host}")
+def login_user(username, password, host, accounts_host, company_id=""):
+    USER[0] = User(
+        username,
+        password,
+        host=host,
+        accounts_host=accounts_host,
+        company_id=company_id,
+    )
+    logger.info("Signing in %s at %s" % (username, accounts_host))
     USER[0].get_token()
     return USER[0]

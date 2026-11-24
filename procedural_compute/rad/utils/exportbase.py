@@ -143,9 +143,9 @@ class ExportBase():
 
         v = c.location.copy()
         v[0]=0.0;v[1]=0.0;v[2]=-1.0
-        vd = c.matrix_world.to_3x3() * v
+        vd = c.matrix_world.to_3x3() @ v
         v[0]=0.0;v[1]=1.0;v[2]=0.0
-        vu = c.matrix_world.to_3x3() * v
+        vu = c.matrix_world.to_3x3() @ v
 
         text = " -vp %.3f %.3f %.3f  "%(c.location[0],c.location[1],c.location[2])
         text += " -vd %.3f %.3f %.3f  "%(vd[0], vd[1], vd[2])

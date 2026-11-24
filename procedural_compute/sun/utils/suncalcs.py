@@ -285,15 +285,15 @@ def applySolarAzElCurves(ob):
 
     # Get currently selected object
     sc = bpy.context.scene
-    N = sc.Site.northAxis
+    N = sc.Compute.site.northAxis
     
     # Clear animation data
     ob.animation_data_clear()
 
     dt = sc.ODS_SUN.solarDT
-    Long = sc.Site.longitude
-    Lat = sc.Site.latitude
-    TimeZone = sc.Site.timezone
+    Long = sc.Compute.site.longitude
+    Lat = sc.Compute.site.latitude
+    TimeZone = sc.Compute.site.timezone
     Month = sc.ODS_SUN.month
     Day = sc.ODS_SUN.day
 

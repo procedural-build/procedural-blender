@@ -97,7 +97,7 @@ class addClock(bpy.types.Operator):
         # Deselect everything before adding the new objects
         sc = context.scene
         for ob in sc.objects:
-            ob.select = False
+            ob.select_set(False)
         # Add a triangle and line
         clockObj = addObject("clockFace",vlist=[],elist=[])
         bpy.ops.object.mode_set(mode = 'EDIT')
@@ -112,7 +112,7 @@ class addClock(bpy.types.Operator):
         hourHand = addObject("hourHand",vlist=[[0.0,0.0,0.0],[0.0,0.5,0.0]],elist=[[0,1]])
         hourHand.parent = clockObj
         # Set clock object as active
-        sc.objects.active = clockObj
+        context.view_layer.objects.active = clockObj
         # Synchronize the clock hands
         bpy.ops.scene.calcclockhandrotation()
         return{'FINISHED'}

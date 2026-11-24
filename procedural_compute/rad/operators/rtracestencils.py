@@ -101,8 +101,8 @@ class SCENE_OT_rtracestencils(bpy.types.Operator):
             YC = (minY+maxY)/2.0
             X = maxX-minX
             Y = maxY-minY
-            Zvec = (o.matrix_world.to_3x3()*o.data.polygons[0].normal).normalized()
-            Zo = (o.matrix_world*o.data.vertices[0].co)
+            Zvec = (o.matrix_world.to_3x3() @ o.data.polygons[0].normal).normalized()
+            Zo = (o.matrix_world @ o.data.vertices[0].co)
             Z = (Zo + Zvec)[2]
 
             # Get the arguments for the rtrace command

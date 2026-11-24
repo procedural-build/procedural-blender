@@ -78,7 +78,7 @@ class nonPlanarFanFacesSetSet(foamUtils.emptyFile):
         f.write("faceSet nonPlanarFanFaces clear\n")
         for o in bpy.context.selected_objects:
             if o.Compute.CFD.patchType == 'fan':
-                globalNorm = o.matrix_world.to_3x3() * o.data.polygons[0].normal
+                globalNorm = o.matrix_world.to_3x3() @ o.data.polygons[0].normal
                 patchName = foamUtils.formatObjectName(o.name)
                 f.write("faceSet currentFan new patchToFace " + patchName + "\n")
                 f.write("faceSet currentFan delete normalToFace (%f %f %f) 0.001\n"%(globalNorm[0], globalNorm[1], globalNorm[2]))
@@ -107,9 +107,9 @@ class porousZones(foamUtils.genericFoamFile):
                 za = obj.data.vertices[0].co.copy()
                 xa[0]=1.0;xa[1]=0.0;xa[2]=0.0
                 za[0]=0.0;za[1]=0.0;za[2]=1.0
-                xa = obj.matrix_world.to_3x3()*xa
+                xa = obj.matrix_world.to_3x3() @ xa
                 xa.normalize()
-                za = obj.matrix_world.to_3x3()*za
+                za = obj.matrix_world.to_3x3() @ za
                 za.normalize()
                 # Get coefficients
                 dc = obj.Compute.CFD.porous_Dcoeff
