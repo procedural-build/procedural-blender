@@ -65,10 +65,12 @@ def _user():
 
 
 def run_params(settings):
+    target = "local" if getattr(settings, "run_local", False) else "aws"
     return {
         "instance_type": getattr(settings, "instance_type", None) or "c7i.2xlarge",
         "num_nodes": int(getattr(settings, "num_nodes", None) or 1),
         "max_runtime_minutes": int(getattr(settings, "max_runtime_minutes", None) or 60),
+        "target": target,
     }
 
 
@@ -161,7 +163,7 @@ def find_named_task(project_id, name):
 
 
 def submit_task(project_id, name, task_type="cfd", instance_type="c7i.2xlarge",
-                num_nodes=1, max_runtime_minutes=60):
+                num_nodes=1, max_runtime_minutes=60, target="aws"):
     created = _user().request(
         "POST",
         "/v1/project/%s/task" % project_id,
@@ -170,6 +172,7 @@ def submit_task(project_id, name, task_type="cfd", instance_type="c7i.2xlarge",
             "instance_type": instance_type,
             "num_nodes": int(num_nodes),
             "max_runtime_minutes": int(max_runtime_minutes),
+            "target": target,
         },
     )
     task_id = created.get("task_id")
@@ -221,6 +224,11 @@ def prepare_magpy_config(task_id, config, num_nodes):
     return prepared
 
 
+def files_ready(task_id):
+    """Tell the gateway the case files are uploaded and a local run may start."""
+    return _user().request("POST", "/v1/task/%s/files-ready" % task_id)
+
+
 def launch_task(settings, name, config, task_type="cfd"):
     """Submit a run, then write ``config.json`` onto its working directory."""
     project = ensure_project(settings)
@@ -228,6 +236,8 @@ def launch_task(settings, name, config, task_type="cfd"):
     task = submit_task(project["project_id"], name=name, task_type=task_type, **params)
     prepared = prepare_magpy_config(task["task_id"], config, params["num_nodes"])
     put_task_file(task["task_id"], "config.json", json.dumps(prepared))
+    if params["target"] == "local":
+        files_ready(task["task_id"])
     store_task(settings, task, name)
     return task
 

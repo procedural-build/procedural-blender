@@ -25,6 +25,7 @@ class SCENE_PROPS_COMPUTE_CFD_Task(bpy.types.PropertyGroup):
     instance_type: bpy.props.EnumProperty(name="Instance", items=make_tuples(list(INSTANCE_TYPES)), default="c7i.2xlarge", description="Fleet instance type")
     num_nodes: bpy.props.IntProperty(name="Nodes", default=1, min=1, description="Fleet size, including the master")
     max_runtime_minutes: bpy.props.IntProperty(name="Max minutes", default=60, min=1, description="Runtime cap used to reserve credits")
+    run_local: bpy.props.BoolProperty(name="Run locally", default=False, description="Run the solve on this machine with compute-runner")
 
     @property
     def ids(self):
@@ -50,6 +51,7 @@ class SCENE_PROPS_COMPUTE_CFD_Task(bpy.types.PropertyGroup):
         split = L.split()
         split.column().prop(self, "num_nodes")
         split.column().prop(self, "max_runtime_minutes")
+        L.row().prop(self, "run_local")
 
         L.row().operator("scene.compute_operators_cfd", text="Get or Create").command = "get_or_create_project_and_task"
         L.row().operator("scene.compute_operators_cfd", text="Open in Browser").command = "open_in_browser"
