@@ -22,11 +22,13 @@ from procedural_compute.core.utils.subprocesses import waitSTDOUT
 from procedural_compute.core.utils.secrets import secure_login
 import procedural_compute.cfd.solvers
 
+from procedural_compute.core.utils.compute.exceptions import DoesNotExist, RequestError
 from procedural_compute.core.utils.compute.view import (
     delete_task_file,
+    ensure_case_task,
     launch_task,
     list_project_tasks,
-    list_task_files,
+    list_task_tree,
     put_task_file,
     sync_project_and_task,
 )
@@ -55,10 +57,14 @@ def get_system_properties():
     return (project_id, task_id, control_properties, solver_properties, _settings)
 
 
-def launch_cfd_task(name, config):
-    """Submit a CFD run and write its MagPy config.json."""
+def launch_cfd_task(name, config, upload=None):
+    """Start a CFD run and write its MagPy config.json.
+
+    The task is reused across the mesh, solver and control steps so that the
+    case directory accumulates the files each step writes.
+    """
     settings = bpy.context.scene.Compute.CFD.task
-    return launch_task(settings, name, config, task_type="cfd")
+    return launch_task(settings, name, config, task_type="cfd", upload=upload)
 
 
 class SCENE_OT_cfdOperators(bpy.types.Operator):
@@ -104,14 +110,8 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
     def upload_geometry(self, context):
         settings = bpy.context.scene.Compute.CFD.task
         if not settings.task_id:
-            launch_cfd_task(settings.task_name.strip() or "geometry", {
-                "cmd": "pipeline",
-                "task_type": "cfd",
-                "case_dir": "foam",
-                "commands": [],
-                "cpus": [int(i) for i in settings.decompN],
-            })
-        task_id = bpy.context.scene.Compute.CFD.task.task_id
+            ensure_case_task(settings)
+        task_id = settings.task_id
 
         geometry_objects = [obj for obj in bpy.context.visible_objects if not self._separate_stl(obj)]
         geometry = io.StringIO()
@@ -174,16 +174,14 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             )
 
     def write_mesh_files(self, context):
-        """Upload geometry, then submit a run that writes the mesh dictionaries."""
+        """Upload geometry, then run the mesh dictionary writer on the case."""
         mesh_properties = bpy.context.scene.Compute.CFD.mesh
-        task = launch_cfd_task("setup mesh", {
+        return launch_cfd_task("setup mesh", {
             "cmd": "write_mesh",
             "case_dir": "foam",
             "base_mesh": mesh_properties.domain_json(),
             "snappyhex_mesh": mesh_properties.snappy_json(),
-        })
-        self.upload_geometry(context)
-        return task
+        }, upload=lambda: self.upload_geometry(context))
 
     def write_solver_files(self, context):
         solver_properties = bpy.context.scene.Compute.CFD.solver
@@ -198,23 +196,25 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         commands = [
             "blockMesh",
             "snappyHexMesh -overwrite",
-            "reconstructParMesh -constant -mergeTol 1e-6",
-            "!checkMesh -writeSets vtk",
+            "!checkMesh -writeSets",
             "foamToSurface -constant surfaceMesh.obj",
         ]
+        # A decomposed mesh is written under processor*/ and needs merging.
+        if decompN[0] * decompN[1] * decompN[2] > 1:
+            commands.insert(2, "!reconstructPar -constant")
         cellset_objects = [obj for obj in bpy.context.visible_objects if obj.Compute.CFD.mesh.makeCellSet]
         if cellset_objects:
-            commands.append("!setSet -batch zones.setSet")
+            # OpenFOAM 14 replaced setSet with topoSet and reads a
+            # system/topoSetDict. MagPy still writes the legacy file.
+            logger.warning("Cell sets are not written for OpenFOAM 14 yet. Meshing without them.")
 
-        task = launch_cfd_task("mesh", {
+        return launch_cfd_task("mesh", {
             "task_type": "cfd",
             "cmd": "pipeline",
             "case_dir": "foam",
             "cpus": [int(i) for i in decompN],
             "commands": commands,
-        })
-        self.upload_geometry(context)
-        return task
+        }, upload=lambda: self.upload_geometry(context))
 
     def run_solver(self, context):
         solver_properties = bpy.context.scene.Compute.CFD.solver
@@ -230,7 +230,7 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             ],
             "cpus": [int(i) for i in decompN],
             "iterations": {"init": control_properties.endTime},
-        })
+        }, upload=lambda: self.upload_geometry(context))
 
     def run_wind_tunnel(self, context):
         mesh_properties = bpy.context.scene.Compute.CFD.mesh
@@ -253,7 +253,7 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
                 "init": control_properties.endTime,
                 "run": control_properties.iters_n or control_properties.endTime,
             },
-        })
+        }, upload=lambda: self.upload_geometry(context))
 
     def probe_vwt(self, context):
         solver_properties = bpy.context.scene.Compute.CFD.solver
@@ -301,44 +301,36 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             "patches": [obj.name for obj in bpy.context.selected_objects if obj.type == "MESH"],
             "set_foam_patch_fields": False,
             "cpus": [control_properties.threshold_cpus, 1, 1],
-        })
-        self.upload_epw()
+        }, upload=lambda: self.upload_epw(context))
         return task
 
-    def _root_files(self):
+    def _task_files(self):
         task_id = bpy.context.scene.Compute.CFD.task.task_id
-        return list_task_files(task_id), task_id
+        if not task_id:
+            return [], ""
+        return list_task_tree(task_id), task_id
 
-    def clean_processor_dirs(self, context, path_prefix="foam"):
-        files, task_id = self._root_files()
-        processor_paths = set()
-        for _file in files:
-            name = _file.get("file") or ""
-            processor_paths.update(re.findall(f'{path_prefix}/processor[0-9]*/', name))
-            if re.match(r'processor[0-9]*$', name):
-                processor_paths.add(name)
-        logger.info(f"Got processor paths at the task root: {processor_paths}")
-        for path in processor_paths:
-            if files and next((item for item in files if item.get("file") == path), {}).get("kind") == "dir":
-                logger.info(f"Skipping directory {path}. The file API deletes files.")
-                continue
+    def _delete_files(self, task_id, paths):
+        for path in sorted(paths, reverse=True):
             delete_task_file(task_id, path)
-            logger.info(f"Deleted processor path: {path}")
-            time.sleep(0.05)
+            logger.info(f"Deleted task file: {path}")
+            time.sleep(0.02)
 
-    def clean_mesh_files(self, context, path_prefix="foam/constant"):
-        files, task_id = self._root_files()
-        mesh_files = set()
-        for _file in files:
-            name = _file.get("file") or ""
-            paths = re.findall(f'{path_prefix}/polyMesh/.*', name)
-            paths = [i for i in paths if not i.endswith("blockMeshDict")]
-            mesh_files.update(paths)
-        logger.info(f"Got mesh file paths: {mesh_files}")
-        for path in mesh_files:
-            delete_task_file(task_id, path)
-            logger.info(f"Deleted mesh file path: {path}")
-            time.sleep(0.05)
+    def clean_processor_dirs(self, context):
+        files, task_id = self._task_files()
+        processor_paths = [path for path in files if re.search(r"(^|/)processor[0-9]+/", path)]
+        logger.info(f"Got {len(processor_paths)} processor files")
+        self._delete_files(task_id, processor_paths)
+
+    def clean_mesh_files(self, context, path_prefix="foam"):
+        files, task_id = self._task_files()
+        mesh_files = [
+            path for path in files
+            if re.match(rf"{path_prefix}/constant/polyMesh/", path)
+            or path in (f"{path_prefix}/case.foam", f"{path_prefix}/system/blockMeshDict")
+        ]
+        logger.info(f"Got {len(mesh_files)} mesh files")
+        self._delete_files(task_id, mesh_files)
 
     def upload_probe_points(self, context):
         control_properties = bpy.context.scene.Compute.CFD.control
@@ -378,8 +370,7 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             ],
             "fields": fields,
             "sets": sample_sets,
-        })
-        self.upload_probe_points(context)
+        }, upload=lambda: self.upload_probe_points(context))
         if postproc_properties.auto_load_probes:
             self.load_probes(context)
         return task
@@ -420,11 +411,10 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
 
         # We should first check the VWT folder and get all of the angles that are available
         logger.info(f"Getting file list for task: {task_id}")
-        all_files = list_task_files(task_id)
+        all_files = list_task_tree(task_id)
 
-        # The gateway lists the task root. Nested probe files are requested by path.
         prefix = f"{postproc_properties.task_case_dir}/postProcessing/internalCloud/"
-        filenames = [f.get("file") for f in all_files if f.get("file").startswith(prefix)]
+        filenames = [path for path in all_files if path.startswith(prefix)]
         #filenames = filenames[:1] # for debugging only
         logger.info(f"Got probe files: {filenames}")
 
@@ -454,17 +444,17 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
 
         # We should first check the VWT folder and get all of the angles that are available
         logger.info(f"Getting file list for task: {task_id}")
-        all_files = list_task_files(task_id)
+        all_files = list_task_tree(task_id)
 
         # Look at the 0 folder to get the fields
         prefix = f"{postproc_properties.matrix_result_case_dir}/0/"
-        field_filenames = set([f.get("file") for f in all_files if (f.get("file") or "").startswith(prefix)])
+        field_filenames = {path for path in all_files if path.startswith(prefix)}
         fields = [i.split("/")[-1] for i in field_filenames]
         logger.info(f"Got fields: {fields} from files in 0 folder: {field_filenames}")
 
         # Filter just the files we want
         _regex = f"{postproc_properties.matrix_result_case_dir}/[^/]*\\.({'|'.join(fields)})"
-        filenames = [f.get("file") for f in all_files if re.match(_regex, f.get("file"))]
+        filenames = [path for path in all_files if re.match(_regex, path)]
         #filenames = filenames[:1] # for debugging only
         logger.info(f"Getting result matrix: {filenames}")
 
@@ -472,15 +462,29 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             self.load_field_result_matrix(context, filename=filename)
 
     def clean_task(self, context):
-        project_id = bpy.context.scene.Compute.CFD.task.project_id
-        task_id = bpy.context.scene.Compute.CFD.task.task_id
-        files = list_task_files(task_id)
-        root_files = [item for item in files if item.get("file") and item.get("file") != "logs" and item.get("kind") != "dir"]
-        logger.info(f"Deleting {len(root_files)} root files on task {task_id}")
-        to_json([item.get("file") for item in root_files], log=True)
-        for item in root_files:
-            delete_task_file(task_id, item["file"])
-            time.sleep(0.05)
+        settings = bpy.context.scene.Compute.CFD.task
+        project_id = settings.project_id
+        task_id = settings.task_id
+        if not task_id:
+            logger.info("No task set. Nothing to clean.")
+            return None
+        try:
+            files = list_task_tree(task_id)
+        except DoesNotExist:
+            files = None
+        except RequestError as exc:
+            if exc.status_code != 404:
+                raise
+            files = None
+        if files is None:
+            logger.info(f"Task {task_id} does not exist. Clearing the stored task id.")
+            settings.task_id = ""
+            settings.task_data = ""
+            return None
+        case_files = [path for path in files if not path.startswith("logs/")]
+        logger.info(f"Deleting {len(case_files)} files on task {task_id}")
+        to_json(case_files, log=True)
+        self._delete_files(task_id, case_files)
         tasks = list_project_tasks(project_id) if project_id else []
         logger.info(f"Project {project_id} has {len(tasks)} tasks. Leaving them in place.")
 

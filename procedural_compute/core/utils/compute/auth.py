@@ -15,6 +15,8 @@ import json
 import logging
 from datetime import datetime, timezone
 
+from .exceptions import RequestError
+
 logger = logging.getLogger(__name__)
 
 _ACCOUNTS_PREFIXES = ("/api/session", "/api/me", "/api/companies", "/api/login")
@@ -189,7 +191,7 @@ class User():
             msg = _error_message(err.read().decode("utf-8", errors="replace"))
             logger.info(msg)
             self.last_response = None
-            raise Exception(msg)
+            raise RequestError(msg, err.code) from err
         return self._read_body(self.last_response)
 
     def get_token(self):

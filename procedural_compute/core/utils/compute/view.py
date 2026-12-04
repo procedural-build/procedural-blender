@@ -5,9 +5,13 @@ and the MagPy ``config.json`` are written onto that task with the file API.
 """
 
 import json
+import logging
+import time
 
-from .exceptions import DoesNotExist, MultipleObjectsReturned
+from .exceptions import DoesNotExist, MultipleObjectsReturned, RequestError
 from .auth import USER
+
+logger = logging.getLogger(__name__)
 
 
 INSTANCE_TYPES = (
@@ -23,6 +27,8 @@ INSTANCE_TYPES = (
 )
 
 _PIPELINE_CMDS = {"pipeline", "wind_tunnel", "run_wind_tunnel", "run_wind_thresholds"}
+
+_TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 
 
 class GenericViewSet():
@@ -132,7 +138,12 @@ def list_project_tasks(project_id, status=None):
 
 
 def get_task(task_id):
-    task = _user().request("GET", "/v1/task/%s" % task_id)
+    try:
+        task = _user().request("GET", "/v1/task/%s" % task_id)
+    except RequestError as exc:
+        if exc.status_code == 404:
+            raise DoesNotExist("Task %s was not found" % task_id) from exc
+        raise
     if not isinstance(task, dict) or not task.get("task_id"):
         raise DoesNotExist("Task %s was not found" % task_id)
     return task
@@ -196,13 +207,14 @@ def delete_task_file(task_id, path):
     return _user().request("DELETE", "/v1/task/%s/file/%s" % (task_id, path.strip("/")))
 
 
-def list_task_files(task_id):
-    """Return root entries as ``{"file", "kind", "size"}``.
+def list_task_files(task_id, path=""):
+    """Return entries as ``{"file", "kind", "size"}`` for one directory.
 
-    The gateway lists one directory, the task root. Nested case files are
-    fetched by the path that was uploaded.
+    The gateway lists one directory at a time. An empty *path* is the task
+    root; nested case files are listed by their directory.
     """
-    body = _user().request("GET", "/v1/task/%s/file" % task_id)
+    params = {"path": path} if path else None
+    body = _user().request("GET", "/v1/task/%s/file" % task_id, query_params=params)
     entries = body.get("entries") or [] if isinstance(body, dict) else []
     return [
         {"file": entry.get("name") or "", "kind": entry.get("kind"), "size": entry.get("size")}
@@ -210,15 +222,41 @@ def list_task_files(task_id):
     ]
 
 
-def prepare_magpy_config(task_id, config, num_nodes):
-    """Shape a MagPy ``config.json`` for ``magpy -c /mnt/cluster/config.json``."""
+def list_task_tree(task_id, path=""):
+    """Return the relative paths of every file under *path*."""
+    found = []
+    for entry in list_task_files(task_id, path):
+        name = entry.get("file") or ""
+        child = "%s/%s" % (path, name) if path else name
+        if entry.get("kind") == "dir":
+            found.extend(list_task_tree(task_id, child))
+        elif name:
+            found.append(child)
+    return found
+
+
+def post_task_config(task_id, config):
+    """Store *config* on the task row and write ``config.json`` onto the task."""
+    return _user().request("POST", "/v1/task/%s/config" % task_id, {"config": config})
+
+
+def prepare_magpy_config(task_id, config, num_nodes, target="local"):
+    """Shape a MagPy ``config.json`` for ``magpy -c /mnt/cluster/config.json``.
+
+    A local run gets its ``machine_info`` from the gateway, which takes the
+    core count from ``cpus``. A fleet run names the master it already has.
+    """
     prepared = dict(config or {})
     cmd = prepared.get("cmd") or ""
     if cmd.startswith("cfd.io.tasks."):
         prepared["cmd"] = cmd.rsplit(".", 1)[-1]
     prepared.setdefault("case_dir", "foam")
     prepared.pop("task_id", None)
-    if prepared.get("cmd") in _PIPELINE_CMDS and "machine_info" not in prepared:
+    if (
+        prepared.get("cmd") in _PIPELINE_CMDS
+        and "machine_info" not in prepared
+        and target != "local"
+    ):
         prepared["machine_info"] = [{"ip": "localhost", "cpus": int(num_nodes)}]
     prepared.pop("sleep_on_exit", None)
     return prepared
@@ -229,16 +267,104 @@ def files_ready(task_id):
     return _user().request("POST", "/v1/task/%s/files-ready" % task_id)
 
 
-def launch_task(settings, name, config, task_type="cfd"):
-    """Submit a run, then write ``config.json`` onto its working directory."""
+def requeue_when_finished(task, name, config, timeout=6 * 60 * 60, poll=2.0):
+    """Queue another run of *task* and return the updated task.
+
+    A local task is one container run. The case directory is kept, so the
+    mesh, solver and control steps write into the same case. A run that is
+    still waiting or running is allowed to finish first.
+    """
+    task_id = str(task["task_id"])
+    if str(task.get("target") or "") != "local":
+        raise DoesNotExist("Task %s is not a local run" % task_id)
+    remaining = timeout
+    while str(task.get("status") or "") not in _TERMINAL_STATUSES:
+        if remaining <= 0:
+            raise Exception("Task %s did not finish within %s seconds" % (task_id, timeout))
+        logger.info("Waiting for task %s (status %s) before the next step" % (task_id, task.get("status")))
+        time.sleep(poll)
+        remaining -= poll
+        task = get_task(task_id)
+    return _user().request("POST", "/v1/task/%s/requeue" % task_id, {"name": name, "config": config})
+
+
+def reusable_task(settings):
+    """Return the stored local task when another run may use it, else None."""
+    task_id = (settings.task_id or "").strip()
+    if not task_id:
+        return None
+    try:
+        task = get_task(task_id)
+    except DoesNotExist:
+        return None
+    if str(task.get("target") or "") != "local":
+        return None
+    return task
+
+
+def ensure_case_task(settings, name="geometry", task_type="cfd"):
+    """Create the local case task when there is none, without queueing a run.
+
+    Uploading geometry before any run needs a working directory. A local task
+    that has never been started waits in ``awaiting_files``; the next run
+    step replaces its config and marks it ready.
+    """
+    name = (getattr(settings, "task_name", "") or "").strip() or name
+    task = reusable_task(settings)
+    if task is not None:
+        store_task(settings, task, name)
+        return task
+    params = run_params(settings)
+    if params["target"] != "local":
+        raise Exception("Set a task name and run a CFD step first")
+    project = ensure_project(settings)
+    task = submit_task(project["project_id"], name=name, task_type=task_type, **params)
+    prepared = prepare_magpy_config(
+        task["task_id"],
+        {"cmd": "pipeline", "case_dir": "foam", "commands": []},
+        params["num_nodes"],
+    )
+    post_task_config(task["task_id"], prepared)
+    store_task(settings, task, name)
+    return task
+
+
+def _awaiting_files(task):
+    """True for a local task that was submitted but never marked ready."""
+    return (
+        str(task.get("status") or "") == "QUEUED"
+        and str(task.get("local_phase") or "") == "awaiting_files"
+    )
+
+
+def launch_task(settings, name, config, task_type="cfd", upload=None):
+    """Start a run on the stored task, or on a new one.
+
+    One task holds one case. The first call submits it; later calls queue the
+    same task again so mesh and solver files from earlier steps stay in the
+    case. The task keeps the case name (``task_name``), so the next press of
+    "Get or Create" finds the same case. *upload* writes the case files
+    before the task is marked ready, which is the order the runner needs.
+    """
     project = ensure_project(settings)
     params = run_params(settings)
-    task = submit_task(project["project_id"], name=name, task_type=task_type, **params)
-    prepared = prepare_magpy_config(task["task_id"], config, params["num_nodes"])
-    put_task_file(task["task_id"], "config.json", json.dumps(prepared))
+    case_name = (getattr(settings, "task_name", "") or "").strip() or name
+    task = reusable_task(settings)
+    if task is not None:
+        prepared = prepare_magpy_config(task["task_id"], config, params["num_nodes"], params["target"])
+        if _awaiting_files(task):
+            post_task_config(task["task_id"], prepared)
+        else:
+            task = requeue_when_finished(task, None, prepared)
+    else:
+        task = submit_task(project["project_id"], name=case_name, task_type=task_type, **params)
+        prepared = prepare_magpy_config(task["task_id"], config, params["num_nodes"], params["target"])
+        post_task_config(task["task_id"], prepared)
+    store_task(settings, task, case_name)
+    if upload is not None:
+        upload()
     if params["target"] == "local":
         files_ready(task["task_id"])
-    store_task(settings, task, name)
     return task
 
 
