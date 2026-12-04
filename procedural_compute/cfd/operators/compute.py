@@ -193,9 +193,11 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
 
     def run_mesh_pipeline(self, context):
         decompN = bpy.context.scene.Compute.CFD.task.decompN
+        # snappyHexMeshExt extracts the feature edges from the STL and snaps
+        # to them in one run, so no surfaceFeatureExtract step is needed.
         commands = [
             "blockMesh",
-            "snappyHexMesh -overwrite",
+            "snappyHexMeshExt -overwrite",
             "!checkMesh -writeSets",
             "foamToSurface -constant surfaceMesh.obj",
         ]

@@ -29,8 +29,10 @@ class SCENE_PROPS_COMPUTE_CFDMesh(bpy.types.PropertyGroup):
     minRefinementCells: bpy.props.IntProperty(name="minRefinementCells", default=10, description="Minimum number of cells for subdivision")
     nCellsBetweenLevels: bpy.props.IntProperty(name="nCellsBetweenLevels", default=2, description="Cells between levels")
     resolveFeatureAngle: bpy.props.FloatProperty(name="resolveFeatureAngle", description="Angle to resolve features", step=1, precision=1, default=0.52, subtype="ANGLE")
+    featureRefineAngle: bpy.props.FloatProperty(name="Feature Angle", description="STL edges sharper than this are feature edges. snappyHexMeshExt extracts them, so no surfaceFeatureExtract step is needed. Negative disables extraction", default=30.0, min=-1.0, max=180.0, subtype="ANGLE")
 
     # Snappy Hex Mesh parameters
+    nFeatureSnapIter: bpy.props.IntProperty(name="Feature Snap Iter", default=0, min=0, description="Feature snapping iterations. 0 uses the mesher default (10, or 50 for snappyHexMeshExt)")
     nSmoothPatch: bpy.props.IntProperty(name="nSmoothPatch", default=3, description="Number of Patch Smoothing Iterations")
     nSolveIter: bpy.props.IntProperty(name="nSolveIter", default=30, description="Number of Solver Iterations")
     nRelaxIter: bpy.props.IntProperty(name="nRelaxIter", default=5, description="Number of Relaxation Iterations")
@@ -80,12 +82,14 @@ class SCENE_PROPS_COMPUTE_CFDMesh(bpy.types.PropertyGroup):
             row = box_layout.row()
             row.prop(self, "nCellsBetweenLevels")
             row.prop(self, "minRefinementCells")
+            box_layout.row().prop(self, "featureRefineAngle")
 
         # Castellated mesh settings
         box_layout = layout.box()
         box_layout.row().prop(self, "snap")
         if self.snap:
             box_layout.row().prop(self, "tolerance")
+            box_layout.row().prop(self, "nFeatureSnapIter")
 
         # Castellated mesh settings
         box_layout = layout.box()
@@ -277,12 +281,17 @@ class SCENE_PROPS_COMPUTE_CFDMesh(bpy.types.PropertyGroup):
                 'maxLocalCells': self.maxLocalCells,
                 'maxGlobalCells': self.maxGlobalCells,
                 'minRefinementCells': self.minRefinementCells,
-                'nCellsBetweenLevels': self.nCellsBetweenLevels
+                'nCellsBetweenLevels': self.nCellsBetweenLevels,
+                'featureRefineAngle': self.featureRefineAngle
             },
             'snapControls': {
                 'tolerance': self.tolerance
             }
         }
+
+        # 0 leaves the mesher's own default in place.
+        if self.nFeatureSnapIter > 0:
+            overrides_dict['snapControls']['nFeatureSnapIter'] = self.nFeatureSnapIter
 
         # json dictionary
         json_dict = {
