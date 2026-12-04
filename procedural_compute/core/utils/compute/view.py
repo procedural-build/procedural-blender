@@ -220,7 +220,7 @@ def prepare_magpy_config(task_id, config, num_nodes):
     prepared.pop("task_id", None)
     if prepared.get("cmd") in _PIPELINE_CMDS and "machine_info" not in prepared:
         prepared["machine_info"] = [{"ip": "localhost", "cpus": int(num_nodes)}]
-    prepared["sleep_on_exit"] = prepared.get("sleep_on_exit", True)
+    prepared.pop("sleep_on_exit", None)
     return prepared
 
 

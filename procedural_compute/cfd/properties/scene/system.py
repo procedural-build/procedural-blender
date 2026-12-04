@@ -13,7 +13,7 @@ from procedural_compute.core.utils import make_tuples
 
 class SCENE_PROPS_COMPUTE_CFDSystem(bpy.types.PropertyGroup):
 
-    # Legacy system settings from ODS Studio
+    # Parallel decomposition settings for the CFD case.
     runMPI: bpy.props.BoolProperty(name="runMPI", description="Do MPIRun", default=False)
     items_list = make_tuples(["simple", "hierarchical"])
     decompMethod: bpy.props.EnumProperty(name="decompMethod", items=items_list, description="Decomposition Method", default="hierarchical")
@@ -22,7 +22,7 @@ class SCENE_PROPS_COMPUTE_CFDSystem(bpy.types.PropertyGroup):
     decompDelta: bpy.props.FloatProperty(name="Delta", step=1, precision=3, default=0.001, description="delta value for MPI decomposition")
     decompOrder: bpy.props.StringProperty(name="Order", default='xyz', description="Order of decomposition")
 
-    caseDir: bpy.props.StringProperty(name="caseDir", default="//foam", maxlen=128, description="Case Directory", subtype='FILE_PATH')
+    caseDir: bpy.props.StringProperty(name="caseDir", default="//foam", maxlen=128, description="Case Directory", subtype='FILE_PATH', options={'PATH_SUPPORTS_BLEND_RELATIVE'})
     machines: bpy.props.StringProperty(name="Machines", default="localhost", description="Machines for MPIrun (comma separated)")
     if 'Windows' in bpy.app.build_platform.decode():
         homedir: bpy.props.StringProperty(name="OFHomeDir", default="C:/OpenFOAM", maxlen=128, description="OpenFOAM Home Directory")
