@@ -150,5 +150,30 @@ class LocalTargetTests(unittest.TestCase):
         self.assertIn("/files-ready", calls[2][1])
 
 
+    def test_wait_for_task_retries_a_gateway_error(self) -> None:
+        """A 500 from the gateway while polling must not stop the wait."""
+        from procedural_compute.core.utils.compute.exceptions import RequestError
+
+        task = {"task_id": "tid-1", "status": "RUNNING"}
+        replies: list = [
+            RequestError("Internal server error", 500),
+            {"task_id": "tid-1", "status": "COMPLETED"},
+        ]
+
+        def fake_get_task(_task_id):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with (
+            patch.object(view, "get_task", fake_get_task),
+            patch.object(view.time, "sleep", lambda _seconds: None),
+        ):
+            finished = view.wait_for_task(task, timeout=5, poll=0)
+
+        self.assertEqual(finished["status"], "COMPLETED")
+
+
 if __name__ == "__main__":
     unittest.main(argv=["test_run_local"])

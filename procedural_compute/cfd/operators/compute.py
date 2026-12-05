@@ -16,7 +16,10 @@ import io
 import re
 import time
 
+from mathutils import Vector
+
 from procedural_compute.cfd.utils import foamCaseFiles, asciiSTLExport, mesh, foamUtils
+from procedural_compute.cfd.utils.foamUtils import formatObjectName
 from procedural_compute.core.utils import subprocesses, fileUtils, threads, to_json
 from procedural_compute.core.utils.subprocesses import waitSTDOUT
 from procedural_compute.core.utils.secrets import secure_login
@@ -26,20 +29,24 @@ from procedural_compute.core.utils.compute.exceptions import DoesNotExist, Reque
 from procedural_compute.core.utils.compute.view import (
     delete_task_file,
     ensure_case_task,
+    get_task_file,
     launch_task,
     list_project_tasks,
     list_task_tree,
     put_task_file,
     sync_project_and_task,
+    wait_for_task,
 )
 
 from .utils import (
-    get_sets_from_selected, 
-    color_object, 
-    color_vertices_from_face_attr, 
-    set_face_probe_index, 
-    explode_polygons_to_mesh, 
-    get_probe_points_and_values
+    get_sets_from_objects,
+    get_sets_from_selected,
+    color_object,
+    color_vertices_from_face_attr,
+    set_face_probe_index,
+    explode_polygons_to_mesh,
+    parse_probe_file,
+    probe_fields_from_columns,
 )
 
 import logging
@@ -106,6 +113,11 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         task_id = _settings.task_id
         url = f"{host}/v1/task/{task_id}" if task_id else f"{host}/v1/project"
         bpy.ops.wm.url_open(url=url)
+
+    def upload_case_and_probes(self, context):
+        """Upload the geometry and the probe points before a run"""
+        self.upload_geometry(context)
+        self.upload_probe_points(context, "foam")
 
     def upload_geometry(self, context):
         settings = bpy.context.scene.Compute.CFD.task
@@ -219,7 +231,12 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         }, upload=lambda: self.upload_geometry(context))
 
     def run_solver(self, context):
-        solver_properties = bpy.context.scene.Compute.CFD.solver
+        """Run foamRun, which reads the solver module from the controlDict.
+
+        OpenFOAM 14 has one solver application: foamRun selects the module
+        named by the `solver` entry (incompressibleFluid, fluid, ...) that
+        "Write Solver Files" put in system/controlDict.
+        """
         control_properties = bpy.context.scene.Compute.CFD.control
         decompN = bpy.context.scene.Compute.CFD.task.decompN
         return launch_cfd_task("solution", {
@@ -227,7 +244,7 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             "cmd": "pipeline",
             "case_dir": "foam",
             "commands": [
-                solver_properties.name,
+                "foamRun",
                 "reconstructPar -noZero",
             ],
             "cpus": [int(i) for i in decompN],
@@ -244,7 +261,16 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         cell_dimensions = mesh_properties_json["cell_size"]
         bb = mesh_properties_json["bounding_box"]
         bounding_box = [abs(bb["max"][i] - bb["min"][i]) for i in range(3)]
-        return launch_cfd_task("VirtualWindTunnel", {
+
+        init_iterations = control_properties.endTime
+        run_iterations = control_properties.iters_n or control_properties.endTime
+        logger.info(
+            f"Wind tunnel: {n_angles} angles, {init_iterations} iterations at the first angle and "
+            f"{run_iterations} at the rest. Changing iterations in the task config.json applies "
+            f"to the angles that have not started yet."
+        )
+
+        config = {
             "cmd": "wind_tunnel",
             "base_dir": ".",
             "cpus": [int(i) for i in decompN],
@@ -252,20 +278,27 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             "cell_dimensions": {"x": cell_dimensions, "y": cell_dimensions, "z": cell_dimensions},
             "bounding_box": {"x": bounding_box[0], "y": bounding_box[1], "z": bounding_box[2]},
             "iterations": {
-                "init": control_properties.endTime,
-                "run": control_properties.iters_n or control_properties.endTime,
+                "init": init_iterations,
+                "run": run_iterations,
             },
-        }, upload=lambda: self.upload_geometry(context))
+        }
+
+        # Probe each angle from inside its own case, then the results are
+        # collected per angle into results/VWT/postProcessing
+        probe = self.probe_config(context, required=False)
+        if probe:
+            config["probe"] = probe
+
+        return launch_cfd_task("VirtualWindTunnel", config, upload=lambda: self.upload_case_and_probes(context))
 
     def probe_vwt(self, context):
-        solver_properties = bpy.context.scene.Compute.CFD.solver
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
         (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
 
         attrs = {
             "auto_load_probes": False,
             "probe_fields": "Utrans,p",
-            "task_case_dir": "VWT"
+            "task_case_dir": "results/VWT"
         }
 
         # Backup original values and set them with above values
@@ -334,33 +367,64 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         logger.info(f"Got {len(mesh_files)} mesh files")
         self._delete_files(task_id, mesh_files)
 
-    def upload_probe_points(self, context):
-        control_properties = bpy.context.scene.Compute.CFD.control
+    def probe_sets(self, context, required=True):
+        """The objects to probe: the configured probe object, else the selection"""
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
+        probe_object = postproc_properties.probe_object
+        if probe_object is not None:
+            sets = get_sets_from_objects([probe_object])
+        else:
+            sets = get_sets_from_selected()
 
-        probe_sets = get_sets_from_selected()
-        caseDir = postproc_properties.task_case_dir
+        if not sets and required:
+            raise Exception("Select the mesh objects to probe, or set a probe object in the post-processing panel")
 
+        return sets
+
+    def probe_points_path(self, name, case_dir):
+        """Where the probe points of a set are uploaded in a case"""
+        return f"{case_dir.strip('/')}/system/probes/{name}.pts"
+
+    def upload_probe_points(self, context, case_dir="foam"):
+        """Upload the probe points as a file the case can read
+
+        The wind tunnel reads them from foam/, which it copies into the
+        template of every angle case.
+        """
+        task_id = bpy.context.scene.Compute.CFD.task.task_id
         response = None
-        for probe_set in probe_sets:
+
+        for probe_set in self.probe_sets(context, required=False):
             name = probe_set.get("name")
-            points = probe_set.get("points")
-
-            logger.info(f"Uploading probes from set {name} to the server")
-
-            response = put_task_file(
-                task_id,
-                f"{caseDir}/{name}.pts",
-                points_to_bytes(points),
-            )
+            path = self.probe_points_path(name, case_dir)
+            logger.info(f"Uploading {len(probe_set['points'])} probe points for {name} to {path}")
+            response = put_task_file(task_id, path, points_to_bytes(probe_set["points"]))
 
         return response
 
-    def probe_selected(self, context, dependent_on=None):
+    def probe_config(self, context, required=True):
+        """The probe points and fields, ready to send in a MagPy config"""
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
-        sample_sets = [get_sample_files_set(s) for s in get_sets_from_selected()]
         fields = [i.strip() for i in postproc_properties.probe_fields.split(",") if i.strip()]
+        sets = self.probe_sets(context, required=required)
+
+        if not sets:
+            return None
+
+        logger.info(f"Probing {len(sets)} set(s) for fields: {fields}")
+        return {
+            "fields": fields,
+            "sets": [
+                {"name": probe_set["name"], "file": f"system/probes/{probe_set['name']}.pts"}
+                for probe_set in sets
+            ],
+        }
+
+    def probe_selected(self, context, dependent_on=None):
+        """Probe the selected objects (or the probe object) in the solved case"""
+        postproc_properties = bpy.context.scene.Compute.CFD.postproc
+
+        probe = self.probe_config(context)
         task = launch_cfd_task("probe", {
             "task_type": "cfd",
             "cmd": "pipeline",
@@ -368,13 +432,16 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             "cpus": [8, 1, 1],
             "commands": [
                 "write_sample_set",
-                "!postProcess -func internalCloud",
+                "!foamPostProcess -latestTime",
             ],
-            "fields": fields,
-            "sets": sample_sets,
-        }, upload=lambda: self.upload_probe_points(context))
+            "fields": probe["fields"],
+            "sets": probe["sets"],
+        }, upload=lambda: self.upload_probe_points(context, postproc_properties.task_case_dir))
+
         if postproc_properties.auto_load_probes:
+            wait_for_task(task)
             self.load_probes(context)
+
         return task
 
     def rescale_selected(self, context):
@@ -391,37 +458,52 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             color_vertices_from_face_attr(obj, scale=scale, attr_name=attr_name)
 
     def load_probe_file(self, context, filename=""):
-        from procedural_compute.core.operators import fetch_async, fetch_sync, test_async
-
+        """Download one sampled .xy file and colour the objects from it"""
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
         (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
 
-        file_url = f"/v1/task/{task_id}/file/{filename.strip('/')}"
+        path = filename.strip("/")
+        logger.info(f"Downloading probe results: {path}")
 
-        logger.info(f"Requests async download of file from: {file_url}")
-        fetch_async(
-            file_url,
-            callback=handle_probe_data,
-            callback_kwargs={"scale": [postproc_properties.probe_min_range, postproc_properties.probe_max_range]},
-            timeout=600,
+        response = get_task_file(task_id, path)
+        data = getattr(response, "read_content", None)
+        if data is None:
+            logger.warning(f"No data returned for {path}")
+            return None
+
+        handle_probe_data(
+            f"/v1/task/{task_id}/file/{path}",
+            data,
+            scale=[postproc_properties.probe_min_range, postproc_properties.probe_max_range],
         )
-        #test_async(url=file_url, callback=handle_probe_data)
+        return None
 
     def load_probes(self, context):
+        """Download the sampled .xy files and colour the probed objects.
+
+        OpenFOAM writes one file per sample set and time with a column per
+        field, at <case>/postProcessing/<function>/<angle>[/<time>]/<set>.xy
+        """
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
         (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
 
-        # We should first check the VWT folder and get all of the angles that are available
         logger.info(f"Getting file list for task: {task_id}")
         all_files = list_task_tree(task_id)
 
-        prefix = f"{postproc_properties.task_case_dir}/postProcessing/internalCloud/"
-        filenames = [path for path in all_files if path.startswith(prefix)]
+        prefix = f"{postproc_properties.task_case_dir}/postProcessing/"
+        filenames = [path for path in all_files if path.startswith(prefix) and path.endswith(".xy")]
         #filenames = filenames[:1] # for debugging only
-        logger.info(f"Got probe files: {filenames}")
+
+        if not filenames:
+            logger.warning(f"No probe results found under {prefix}. Run a probe first.")
+            return None
+
+        logger.info(f"Got {len(filenames)} probe files: {filenames}")
 
         for filename in filenames:
             self.load_probe_file(context, filename=filename)
+
+        return None
 
     def load_field_result_matrix(self, context, filename=""):
         from procedural_compute.core.operators import fetch_async, fetch_sync, test_async
@@ -483,7 +565,8 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             settings.task_id = ""
             settings.task_data = ""
             return None
-        case_files = [path for path in files if not path.startswith("logs/")]
+        kept = ("logs/", "config/")
+        case_files = [path for path in files if not path.startswith(kept)]
         logger.info(f"Deleting {len(case_files)} files on task {task_id}")
         to_json(case_files, log=True)
         self._delete_files(task_id, case_files)
@@ -493,15 +576,27 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
 
 bpy.utils.register_class(SCENE_OT_cfdOperators)
 
-def get_object_field_names(file_url):
-    url_parts = [i for i in file_url.split("/") if i]
-    angle = "%06.2f"%(float(url_parts[-2]))
-    file_name = url_parts[-1]
-    file_name_parts = file_name.split("_")
-    object_name = "_".join(file_name_parts[:-1])
-    field_name = file_name_parts[-1].split(".")[0]
-    case_dir = file_url.split("/postProcessing/internalCloud/")[0].split("/")[-1]
-    return (case_dir, angle, object_name, field_name)
+def get_probe_file_names(file_url):
+    """Split a probe result path into its case, angle and sample set name.
+
+    The file lives at
+    ``<case>/postProcessing/<function>/<angle>[/<time>]/<set>.xy``.
+    """
+    parts = [part for part in file_url.split("/") if part]
+    index = parts.index("postProcessing")
+    case_dir = parts[index - 1]
+    angle = parts[index + 2]
+    set_name = parts[-1].rsplit(".", 1)[0]
+    return case_dir, angle, set_name
+
+
+def get_object_by_set_name(set_name):
+    """Find the Blender object a sample set was created from"""
+    for obj in bpy.data.objects:
+        if formatObjectName(obj.name) == set_name:
+            return obj
+    raise Exception(f"No object found for probe set: {set_name}")
+
 
 def get_or_create_collection(parent_collection, name):
     collection = parent_collection.children.get(name)
@@ -511,6 +606,7 @@ def get_or_create_collection(parent_collection, name):
         logger.info(f"Created collection {parent_collection.name} -> {name}")
     return collection
 
+
 def get_or_create_collection_path(path: list):
     _root = bpy.context.collection
     collections = [_root]
@@ -519,12 +615,9 @@ def get_or_create_collection_path(path: list):
     return collections
 
 
-def handle_probe_data(file_url, data, scale=[0, 5]):
-    lines = data.splitlines()
-    logger.info(f"GOT DATA FOR {file_url} with {len(lines)} lines.")
+def add_probe_result_object(case_dir, angle, object_name, field_name, values, points, field_type="vector", scale=[0, 5]):
+    """Copy the probed object, and colour the copy with the probed values"""
 
-    # Deconstruct the file name to get the details of where we will store the object
-    (case_dir, angle, object_name, field_name) = get_object_field_names(file_url)
     target_object_name = f"{angle}-{object_name}-{field_name}"
     logger.info(f"Setting values to collection: {case_dir}/{field_name}/{object_name}-{field_name} in object: {target_object_name} [scale={scale}]")
 
@@ -540,13 +633,12 @@ def handle_probe_data(file_url, data, scale=[0, 5]):
         bpy.data.objects.remove(target_object, do_unlink=True)
 
     # Get the object from where these probes originated
-    obj = bpy.data.objects[object_name]
+    obj = get_object_by_set_name(object_name)
 
     # Set the index of the points against the original object (used later to map result-matrices that don't have coordinates)
     thread_lock.acquire()
     if not "probe_index" in obj.data.attributes:
         explode_polygons_to_mesh(obj)
-        points = [[_to(i, _type=float) for i in line.split()[:3]] for line in lines]
         set_face_probe_index(obj, points)
     thread_lock.release()
 
@@ -558,14 +650,42 @@ def handle_probe_data(file_url, data, scale=[0, 5]):
     logger.info(f"Copied object {obj.name} to {target_object.name} in collection {target_collection.name}")
 
     # Set a custom property that tags the object type
-    target_object["probe_field_type"] = "vector" if len(lines[0].split()) > 4 else "scale"
+    target_object["probe_field_type"] = field_type
 
     # Ensure that this new object is exploded
     explode_polygons_to_mesh(target_object)
-    (centre_points, values) = get_probe_points_and_values(lines)
 
     # Color the object
-    color_object(target_object, values, points=centre_points, scale=scale)
+    color_object(target_object, values, points=points, scale=scale)
+
+
+def handle_probe_data(file_url, data, scale=[0, 5]):
+    lines = data.splitlines()
+    logger.info(f"GOT DATA FOR {file_url} with {len(lines)} lines.")
+
+    (case_dir, angle, object_name) = get_probe_file_names(file_url)
+    angle = "%06.2f" % (float(angle))
+
+    # OpenFOAM samples every field into one file, with a column per component
+    columns, rows = parse_probe_file(data)
+    if not columns or not rows:
+        logger.warning(f"No probe values in {file_url}. Skipping.")
+        return None
+
+    points = [row[:3] for row in rows]
+
+    for (field_name, component_indices) in probe_fields_from_columns(columns):
+        values = []
+        for row in rows:
+            components = [row[index] for index in component_indices]
+            values.append(Vector(components) if len(components) > 1 else Vector([components[0], 0, 0]))
+
+        field_type = "vector" if len(component_indices) > 1 else "scale"
+        add_probe_result_object(
+            case_dir, angle, object_name, field_name, values, points, field_type=field_type, scale=scale
+        )
+
+    return None
 
 def get_matrix_result_object_field_names(file_url):
     url_parts = [i for i in file_url.split("/") if i]

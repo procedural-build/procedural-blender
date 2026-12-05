@@ -30,6 +30,9 @@ _PIPELINE_CMDS = {"pipeline", "wind_tunnel", "run_wind_tunnel", "run_wind_thresh
 
 _TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 
+# Gateway responses that are worth retrying while a run is being polled
+_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+
 
 class GenericViewSet():
     """Small REST helper kept for callers that already hold a base path."""
@@ -147,6 +150,17 @@ def get_task(task_id):
     if not isinstance(task, dict) or not task.get("task_id"):
         raise DoesNotExist("Task %s was not found" % task_id)
     return task
+
+
+def poll_task(task_id):
+    """Read the task, retrying instead of failing on a transient gateway error."""
+    try:
+        return get_task(task_id)
+    except RequestError as exc:
+        if exc.status_code not in _TRANSIENT_STATUSES:
+            raise
+        logger.info("Retrying task %s after gateway error %s" % (task_id, exc.status_code))
+        return None
 
 
 def patch_task(task_id, **fields):
@@ -284,8 +298,25 @@ def requeue_when_finished(task, name, config, timeout=6 * 60 * 60, poll=2.0):
         logger.info("Waiting for task %s (status %s) before the next step" % (task_id, task.get("status")))
         time.sleep(poll)
         remaining -= poll
-        task = get_task(task_id)
+        updated = poll_task(task_id)
+        if updated is not None:
+            task = updated
     return _user().request("POST", "/v1/task/%s/requeue" % task_id, {"name": name, "config": config})
+
+
+def wait_for_task(task, timeout=6 * 60 * 60, poll=2.0):
+    """Block until the run finishes and return the updated task."""
+    task_id = str(task["task_id"])
+    remaining = timeout
+    while str(task.get("status") or "") not in _TERMINAL_STATUSES:
+        if remaining <= 0:
+            raise Exception("Task %s did not finish within %s seconds" % (task_id, timeout))
+        time.sleep(poll)
+        remaining -= poll
+        updated = poll_task(task_id)
+        if updated is not None:
+            task = updated
+    return task
 
 
 def reusable_task(settings):

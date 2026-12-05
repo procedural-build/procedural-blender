@@ -69,16 +69,19 @@ class SCENE_PROPS_COMPUTE_CFDSolver(bpy.types.PropertyGroup):
     RAS: bpy.props.PointerProperty(type=SCENE_PROPS_COMPUTE_CFDSolver_RAS)
     LES: bpy.props.PointerProperty(type=SCENE_PROPS_COMPUTE_CFDSolver_LES)
 
+    # OpenFOAM 14 runs every solver through foamRun, which selects a solver
+    # module with the `solver` entry in system/controlDict
     items_list = make_tuples([
+        "incompressibleFluid",
+        "fluid",
         "potentialFoam",
-        "simpleFoam",
-        "pisoFoam",
-        "buoyantSimpleFoam",
-        "buoyantPimpleFoam",
-        "buoyantBoussinesqSimpleFoam",
-        "buoyantBoussinesqPimpleFoam"
     ])
-    name: bpy.props.EnumProperty(name="solver", items=items_list, description="Solver Name", default="simpleFoam")
+    name: bpy.props.EnumProperty(
+        name="solver",
+        items=items_list,
+        description="Solver module run by foamRun",
+        default="incompressibleFluid",
+    )
 
     items_list = make_tuples(["Laminar", "RAS"])
     turbModel: bpy.props.EnumProperty(name="turbModel", items=items_list, description="Turbulence Model", default="RAS")

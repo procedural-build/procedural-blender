@@ -19,7 +19,7 @@ import json
 
 
 def getSolver():
-    return getattr(procedural_compute.cfd.solvers, bpy.context.scene.Compute.CFD.solver.name)
+    return procedural_compute.cfd.solvers.get_solver(bpy.context.scene.Compute.CFD.solver.name)
 
 
 def setFields(self, context):

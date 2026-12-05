@@ -23,6 +23,43 @@ def get_sets_from_selected():
     return [object_to_set(obj) for obj in bpy.context.selected_objects if obj.type == "MESH"]
 
 
+def get_sets_from_objects(objects):
+    return [object_to_set(obj) for obj in objects if obj.type == "MESH"]
+
+
+def probe_fields_from_columns(columns: list):
+    """Group the sampled columns into fields.
+
+    OpenFOAM writes one column per vector component ('Utrans_x', 'Utrans_y',
+    'Utrans_z') and a single column for a scalar ('p').
+    """
+    fields = []
+    index = 3  # The first three columns are the point coordinates
+    while index < len(columns):
+        name = columns[index]
+        if "_" in name:
+            prefix = name.rsplit("_", 1)[0]
+            components = []
+            while index < len(columns) and columns[index].rsplit("_", 1)[0] == prefix:
+                components.append(index)
+                index += 1
+            fields.append((prefix, components))
+        else:
+            fields.append((name, [index]))
+            index += 1
+    return fields
+
+
+def parse_probe_file(data):
+    """Split a sampled .xy file into its column names, points and rows"""
+
+    lines = [line for line in data.splitlines() if line.strip()]
+    header = next((line for line in lines if line.startswith("#")), "")
+    columns = header.lstrip("#").split()
+    rows = [[float(value) for value in line.split()] for line in lines if not line.startswith("#")]
+    return columns, rows
+
+
 def _scale(value, scale=[0, 1]):
     if value < scale[0]:
         return 0

@@ -32,14 +32,13 @@ class SCENE_PROPS_COMPUTE_CFDMesh(bpy.types.PropertyGroup):
     featureRefineAngle: bpy.props.FloatProperty(name="Feature Angle", description="STL edges sharper than this are feature edges. snappyHexMeshExt extracts them, so no surfaceFeatureExtract step is needed. Negative disables extraction", default=30.0, min=-1.0, max=180.0, subtype="ANGLE")
 
     # Snappy Hex Mesh parameters
-    nFeatureSnapIter: bpy.props.IntProperty(name="Feature Snap Iter", default=0, min=0, description="Feature snapping iterations. 0 uses the mesher default (10, or 50 for snappyHexMeshExt)")
+    nFeatureSnapIter: bpy.props.IntProperty(name="Feature Snap Iter", default=10, min=0, description="Feature snapping iterations. 0 uses the mesher default")
     nSmoothPatch: bpy.props.IntProperty(name="nSmoothPatch", default=3, description="Number of Patch Smoothing Iterations")
     nSolveIter: bpy.props.IntProperty(name="nSolveIter", default=30, description="Number of Solver Iterations")
     nRelaxIter: bpy.props.IntProperty(name="nRelaxIter", default=5, description="Number of Relaxation Iterations")
     tolerance: bpy.props.FloatProperty(name="tolerance", description="Snap Tolerance", default=1.0)
 
     # Feature edge snapping properties
-    nFeatureSnapIter: bpy.props.IntProperty(name="nFeatureSnapIter", default=0, description="Feature Edge Snapping Iterations (0=disable feature edge snapping)")
     implicitFeatureSnap: bpy.props.BoolProperty(name="implicitFeatureSnap", default=False, description="Detect (geometric) features by sampling the surface")
     explicitFeatureSnap: bpy.props.BoolProperty(name="explicitFeatureSnap", default=True, description="Use castellatedMeshControls::features")
     multiRegionFeatureSnap: bpy.props.BoolProperty(name="multiRegionFeatureSnap", default=True, description="Detect features between multiple surfaces (only for explicitFeatureSnap, default = false)")

@@ -146,8 +146,11 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         #foamCaseFiles.controlDict().write()
         sc = bpy.context.scene
         solver = sc.Compute.CFD.solver.name
-        if hasattr(procedural_compute.cfd.solvers, solver):
-            s = getattr(procedural_compute.cfd.solvers, solver)
+        try:
+            s = procedural_compute.cfd.solvers.get_solver(solver)
+        except AttributeError:
+            s = None
+        if s is not None:
             s().caseFiles().controlDict().write()
         print("Done")
         return{'FINISHED'}
@@ -156,8 +159,11 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         sc = bpy.context.scene
         solver = sc.Compute.CFD.solver.name
 
-        if hasattr(procedural_compute.cfd.solvers, solver):
-            s = getattr(procedural_compute.cfd.solvers, solver)
+        try:
+            s = procedural_compute.cfd.solvers.get_solver(solver)
+        except AttributeError:
+            s = None
+        if s is not None:
             if not s.writeCase(s):
                 self.report({'ERROR'}, "This solver should not have an LES Model.  This case will error if you try and run. Use a transient solver.")
                 return{'FINISHED'}

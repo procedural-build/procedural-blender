@@ -15,10 +15,12 @@ from procedural_compute.core.utils.compute.auth import USER
 class SCENE_PROPS_COMPUTE_CFDPostProc(bpy.types.PropertyGroup):
 
     # Server login and token properties
-    task_case_dir: bpy.props.StringProperty(name="Task case_dir", default='VWT', description="Task case_dir (on server)")
+    task_case_dir: bpy.props.StringProperty(name="Task case_dir", default='results/VWT', description="Task case_dir (on server)")
     auto_load_probes: bpy.props.BoolProperty(default=True)
     probe_time_dir: bpy.props.StringProperty(name="Probe time dir", default='0.0', description="The time folder to load probe results")
     probe_fields: bpy.props.StringProperty(name="Probe fields", default='Utrans,p', description="Probe these fields")
+    probe_object: bpy.props.PointerProperty(type=bpy.types.Object, name="Probe object", description="Object to probe (defaults to the selected objects)")
+    probe_at_end: bpy.props.BoolProperty(name="Probe at end", default=True, description="Probe the wind tunnel results at the end of the run")
     load_probe_field: bpy.props.StringProperty(name="Load probe field", default='Utrans', description="Load these fields from the probes")
     probe_min_range: bpy.props.FloatProperty(name="Probe Min Range", default=0.0, description="Probe Min Range")
     probe_max_range: bpy.props.FloatProperty(name="Probe Max Range", default=5.0, description="Probe Max Range")
@@ -37,6 +39,9 @@ class SCENE_PROPS_COMPUTE_CFDPostProc(bpy.types.PropertyGroup):
         row = box.row()
         row.prop(self, "probe_fields")
         row.prop(self, "auto_load_probes", text="Auto Load")
+        row = box.row()
+        row.prop(self, "probe_object")
+        row.prop(self, "probe_at_end", text="Probe VWT")
         box.row().operator("scene.compute_operators_cfd", text="Probe Selected", ).command = "probe_selected"
 
         # Loading of the probe results
