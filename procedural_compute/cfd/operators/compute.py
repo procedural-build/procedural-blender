@@ -102,6 +102,33 @@ def resolve_local_task_dir(root, company_id="", task_id="", case_dir=""):
     return ""
 
 
+def blend_directory():
+    """The folder the open blend file is saved in"""
+    return os.path.dirname(bpy.data.filepath or "")
+
+
+def resolve_epw_path():
+    """The weather file on this machine
+
+    A relative path is read from the blend file's folder. When the file is not
+    there, its name is looked up in that same folder: a demo often keeps the
+    EPW beside the blend, while the panel may still say ``weather/<name>.epw``.
+    """
+    control_properties = bpy.context.scene.Compute.CFD.control
+    configured = bpy.path.abspath(control_properties.epw_file or "")
+    if configured and os.path.isfile(configured):
+        return configured
+
+    candidate = os.path.join(blend_directory(), os.path.basename(configured))
+    if configured and os.path.isfile(candidate):
+        logger.info(f"Reading the weather file from {candidate}")
+        return candidate
+    raise Exception(
+        f"Weather file not found: {configured or '(no EPW set)'}. Set the EPW file "
+        "in the Wind Threshold panel"
+    )
+
+
 def is_time_name(name):
     """True for a time directory name, which is a number"""
     try:
@@ -415,12 +442,11 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         [setattr(postproc_properties, key, value) for key, value in org_attrs.items()]
 
     def upload_epw(self, context=None):
-        control_properties = bpy.context.scene.Compute.CFD.control
         task_id = bpy.context.scene.Compute.CFD.task.task_id
 
-        epw_file = bpy.path.abspath(control_properties.epw_file)
-        epwName = os.path.basename(epw_file)
-        weather_file_path = f"weather/{epwName}"
+        epw_file = resolve_epw_path()
+        epw_name = os.path.basename(epw_file)
+        weather_file_path = f"weather/{epw_name}"
 
         with open(epw_file, "rb") as handle:
             logger.info(f"Uploading file {epw_file}")
@@ -455,7 +481,7 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         control_properties = bpy.context.scene.Compute.CFD.control
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
 
-        epw_name = os.path.basename(bpy.path.abspath(control_properties.epw_file))
+        epw_name = os.path.basename(resolve_epw_path())
         thresholds = self.threshold_config(context)
 
         config = {

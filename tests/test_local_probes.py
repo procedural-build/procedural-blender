@@ -118,6 +118,47 @@ class ProbeCommandTests(unittest.TestCase):
         self.assertEqual(compute.probe_time_overrides([]), {})
 
 
+class EpwPathTests(unittest.TestCase):
+    """The weather file is found beside the blend when the panel path is stale"""
+
+    def _patch_control(self, epw: str):
+        from unittest.mock import MagicMock, patch
+
+        control = MagicMock()
+        control.epw_file = epw
+        scene = MagicMock()
+        scene.Compute.CFD.control = control
+        return patch.object(compute.bpy, "context", MagicMock(scene=scene))
+
+    def test_a_file_next_to_the_blend_is_found(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            epw = Path(tmp) / "site.epw"
+            epw.write_text("weather")
+            with (
+                self._patch_control("weather/site.epw"),
+                patch.object(compute.bpy.path, "abspath", lambda _p: str(Path(tmp) / "weather" / "site.epw")),
+                patch.object(compute, "blend_directory", lambda: tmp),
+            ):
+                self.assertEqual(compute.resolve_epw_path(), str(epw))
+
+    def test_a_missing_file_names_the_path(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                self._patch_control("weather/missing.epw"),
+                patch.object(compute.bpy.path, "abspath", lambda _p: str(Path(tmp) / "weather" / "missing.epw")),
+                patch.object(compute, "blend_directory", lambda: tmp),
+            ):
+                with self.assertRaises(Exception) as error:
+                    compute.resolve_epw_path()
+
+        self.assertIn("missing.epw", str(error.exception))
+        self.assertIn("Wind Threshold", str(error.exception))
+
+
 class LocalProbeFileTests(unittest.TestCase):
     def test_probe_files_are_relative_and_sorted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

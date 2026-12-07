@@ -290,6 +290,40 @@ def files_ready(task_id):
     return _user().request("POST", "/v1/task/%s/files-ready" % task_id)
 
 
+def wait_until_finished(task, timeout=6 * 60 * 60, poll=2.0, report_every=60.0):
+    """Block until the run finishes and return the updated task.
+
+    The wait is logged once a minute rather than once per poll, so a long run
+    states its status and how long it has been waiting without flooding the
+    console. A status that never changes means no runner is executing the
+    task, which the log makes visible.
+    """
+    task_id = str(task["task_id"])
+    remaining = timeout
+    waited = 0.0
+    reported = 0.0
+    while str(task.get("status") or "") not in _TERMINAL_STATUSES:
+        if remaining <= 0:
+            raise Exception(
+                "Task %s did not finish within %s minutes (status %s). Check that a "
+                "compute-runner is running, then start the step again."
+                % (task_id, int(timeout / 60), task.get("status"))
+            )
+        time.sleep(poll)
+        remaining -= poll
+        waited += poll
+        if waited - reported >= report_every:
+            reported = waited
+            logger.info(
+                "Waiting for task %s (status %s, %d minutes elapsed)"
+                % (task_id, task.get("status"), int(waited / 60))
+            )
+        updated = poll_task(task_id)
+        if updated is not None:
+            task = updated
+    return task
+
+
 def requeue_when_finished(task, name, config, timeout=6 * 60 * 60, poll=2.0):
     """Queue another run of *task* and return the updated task.
 
@@ -300,32 +334,13 @@ def requeue_when_finished(task, name, config, timeout=6 * 60 * 60, poll=2.0):
     task_id = str(task["task_id"])
     if str(task.get("target") or "") != "local":
         raise DoesNotExist("Task %s is not a local run" % task_id)
-    remaining = timeout
-    while str(task.get("status") or "") not in _TERMINAL_STATUSES:
-        if remaining <= 0:
-            raise Exception("Task %s did not finish within %s seconds" % (task_id, timeout))
-        logger.info("Waiting for task %s (status %s) before the next step" % (task_id, task.get("status")))
-        time.sleep(poll)
-        remaining -= poll
-        updated = poll_task(task_id)
-        if updated is not None:
-            task = updated
+    wait_until_finished(task, timeout=timeout, poll=poll)
     return _user().request("POST", "/v1/task/%s/requeue" % task_id, {"name": name, "config": config})
 
 
 def wait_for_task(task, timeout=6 * 60 * 60, poll=2.0):
     """Block until the run finishes and return the updated task."""
-    task_id = str(task["task_id"])
-    remaining = timeout
-    while str(task.get("status") or "") not in _TERMINAL_STATUSES:
-        if remaining <= 0:
-            raise Exception("Task %s did not finish within %s seconds" % (task_id, timeout))
-        time.sleep(poll)
-        remaining -= poll
-        updated = poll_task(task_id)
-        if updated is not None:
-            task = updated
-    return task
+    return wait_until_finished(task, timeout=timeout, poll=poll)
 
 
 def reusable_task(settings):
