@@ -1,7 +1,14 @@
 import random
 
+import bpy
+
+from procedural_compute.core.utils.colorscales import DEFAULT_COLOR_SCALE, sample
+
 import logging
 logger = logging.getLogger(__name__)
+
+PROBE_MATERIAL_NAME = "ComputeProbeResults"
+COLOR_LAYER_NAME = "Col"
 
 
 def _get_color_or_random(index, colors):
@@ -51,10 +58,40 @@ def explode_polygons_to_mesh(obj, force=False):
     obj.data.from_pydata(vertices, [], faces)
 
 
-def color_polygons(obj, values = [], alpha=1.0, try_explode=True, force_explode=False):
-    """ Color the polygons of an object on a colorscale
-    NOTE: Use a ColorRamp in the ShadingEditor (nodes) to generate a colormap
+def ensure_probe_material(obj, color_layer=COLOR_LAYER_NAME):
+    """Give *obj* an unlit material that shows its colour layer
+
+    The Solid viewport draws the colour layer directly, but Material Preview
+    and Rendered only see materials, so the same colours are wired through an
+    emission shader to keep a flat, comparable look.
     """
+    material = bpy.data.materials.get(PROBE_MATERIAL_NAME)
+    if material is None:
+        material = bpy.data.materials.new(PROBE_MATERIAL_NAME)
+        material.use_nodes = True
+        nodes = material.node_tree.nodes
+        nodes.clear()
+
+        output = nodes.new('ShaderNodeOutputMaterial')
+        output.location = (300, 0)
+        emission = nodes.new('ShaderNodeEmission')
+        emission.location = (0, 0)
+        attribute = nodes.new('ShaderNodeVertexColor')
+        attribute.layer_name = color_layer
+        attribute.location = (-250, 0)
+
+        material.node_tree.links.new(attribute.outputs['Color'], emission.inputs['Color'])
+        material.node_tree.links.new(emission.outputs['Emission'], output.inputs['Surface'])
+        material.diffuse_color = (0.8, 0.8, 0.8, 1.0)
+
+    if material.name not in [item.name for item in obj.data.materials if item]:
+        obj.data.materials.append(material)
+    return material
+
+
+def color_polygons(obj, values=[], alpha=1.0, try_explode=True, force_explode=False,
+                   colorscale=DEFAULT_COLOR_SCALE, material=True):
+    """Color the polygons of an object from values in 0..1 on a colour map"""
     mesh = obj.data
 
     # Check the number of faces match the number of values provided
@@ -70,12 +107,13 @@ def color_polygons(obj, values = [], alpha=1.0, try_explode=True, force_explode=
     color_layer = _get_or_create_color_layer(mesh)
     # Color the polygons
     for polygon in mesh.polygons:
-        # Get the color to use
-        #value = _get_value_or_random(polygon.index, values)
-        value = values[polygon.index]
+        red, green, blue = sample(colorscale, values[polygon.index])
         # Set the color for the vertices from the face color
         for vi in polygon.vertices:
-            color_layer.data[vi].color = (value, value, value, alpha)
+            color_layer.data[vi].color = (red, green, blue, alpha)
+
+    if material:
+        ensure_probe_material(obj)
 
 
 def print_poly_colors(obj):

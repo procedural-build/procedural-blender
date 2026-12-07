@@ -15,10 +15,10 @@ class SCENE_PROPS_COMPUTE_CFD_Task(bpy.types.PropertyGroup):
     # Project and task name
     project_name: bpy.props.StringProperty(name="Project Name", default='', description="Project name")
     project_number: bpy.props.StringProperty(name="Project Number", default='', description="Project number (optional)")
-    project_id: bpy.props.StringProperty(name="Project ID", default='', description="Project ID")
+    project_id: bpy.props.StringProperty(name="Project ID", default='', description="Project ID (edit and press Load IDs to open an existing project)")
     project_data: bpy.props.StringProperty(name="Project data", default='', description="Project data")
     task_name: bpy.props.StringProperty(name="Task Name", default='', description="Task name")
-    task_id: bpy.props.StringProperty(name="Task ID", default='', description="Task ID")
+    task_id: bpy.props.StringProperty(name="Task ID", default='', description="Task ID (edit and press Load IDs to open an existing task)")
     task_data: bpy.props.StringProperty(name="Task data", default='', description="Task data")
 
     decompN: bpy.props.IntVectorProperty(name="Nxyz", description="Splits in XYZ", default=(1, 1, 1), min=1)
@@ -38,14 +38,10 @@ class SCENE_PROPS_COMPUTE_CFD_Task(bpy.types.PropertyGroup):
         L.row().label(text="Project/Task")
 
         L.row().prop(self, "project_name")
-        row = L.row()
-        row.prop(self, "project_id")
-        row.enabled = False
+        L.row().prop(self, "project_id")
 
         L.row().prop(self, "task_name")
-        row = L.row()
-        row.prop(self, "task_id")
-        row.enabled = False
+        L.row().prop(self, "task_id")
 
         L.row().prop(self, "instance_type")
         split = L.split()
@@ -54,6 +50,7 @@ class SCENE_PROPS_COMPUTE_CFD_Task(bpy.types.PropertyGroup):
         L.row().prop(self, "run_local")
 
         L.row().operator("scene.compute_operators_cfd", text="Get or Create").command = "get_or_create_project_and_task"
+        L.row().operator("scene.compute_operators_cfd", text="Load IDs").command = "load_ids"
         L.row().operator("scene.compute_operators_cfd", text="Open in Browser").command = "open_in_browser"
 
         L.row().prop(self, "decompN")

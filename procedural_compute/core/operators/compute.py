@@ -7,7 +7,7 @@
 ###########################################################
 
 
-from procedural_compute.core.utils.compute.view import sync_project_and_task
+from procedural_compute.core.utils.compute.view import load_by_ids, sync_project_and_task
 from procedural_compute.core.utils.compute.auth import USER
 from procedural_compute.core.utils.secrets import secure_login
 import bpy
@@ -64,6 +64,10 @@ class SCENE_OT_COMPUTE_CORE(bpy.types.Operator):
     def get_or_create_project_and_task(self):
         _settings = bpy.context.scene.Compute.task
         return sync_project_and_task(_settings)
+
+    def load_ids(self):
+        """Open the task and project whose ids are typed in the panel"""
+        return load_by_ids(bpy.context.scene.Compute.task)
 
     def open_in_browser(self):
         auth = bpy.context.scene.Compute.auth

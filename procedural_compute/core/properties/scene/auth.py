@@ -14,7 +14,7 @@ class SCENE_PROPS_COMPUTE_CORE_AUTH(bpy.types.PropertyGroup):
     # Accounts session and the compute gateway.
     accounts_host: bpy.props.StringProperty(name="Accounts", default='http://localhost:8090', description="auth-accounts-service URL")
     host: bpy.props.StringProperty(name="Gateway", default='http://localhost:8000', description="compute-api-gateway URL")
-    company_id: bpy.props.StringProperty(name="Company", default='', description="Accounts company id or slug sent as X-Company-Id")
+    company_id: bpy.props.StringProperty(name="Company ID", default='', description="Accounts company id or slug sent as X-Company-Id")
     companies: bpy.props.StringProperty(name="Companies", default='', description="Companies returned at login")
     username: bpy.props.StringProperty(name="Username", default='', description="Accounts username")
     password: bpy.props.StringProperty(name="Password", default='', description="Accounts password")

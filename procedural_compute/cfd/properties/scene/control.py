@@ -100,6 +100,9 @@ class SCENE_PROPS_COMPUTE_CFDControl(bpy.types.PropertyGroup):
     thresholds: bpy.props.StringProperty(name="thresholds", default=json.dumps(THRESHOLDS["Lawson2001"]), description="Thresholds for different wind comfort categories. Input should be valid JSON.")
     north_angle: bpy.props.FloatProperty(name="northAngle", default=0.0, description="The angle to true north RELATIVE to the model orientation")
     threshold_cpus: bpy.props.IntProperty(name="thresholdCPUs", default=8, description="CPUs to use")
+    threshold_patch: bpy.props.StringProperty(name="thresholdPatch", default="MinZ", description="Patch sampled when no probe object is set")
+    threshold_offset: bpy.props.FloatProperty(name="thresholdOffset", default=1.2, description="Height above the sampled patch, in metres")
+    threshold_out_dir: bpy.props.StringProperty(name="thresholdOutDir", default="results/urbanComfort", description="Task folder that receives the threshold results")
 
     def drawMenu(self, layout):
         sc = bpy.context.scene
@@ -126,6 +129,10 @@ class SCENE_PROPS_COMPUTE_CFDControl(bpy.types.PropertyGroup):
         box.row().prop(self, "preset_thresholds")
         box.row().prop(self, "thresholds")
         box.row().prop(self, "north_angle")
+        split = box.split()
+        split.column().prop(self, "threshold_patch")
+        split.column().prop(self, "threshold_offset")
+        box.row().prop(self, "threshold_out_dir")
         split = box.split()
         split.column().prop(self, "threshold_cpus")
         split.column().operator("scene.compute_operators_cfd", text="Run Wind Thresholds").command = "run_wind_thresholds"

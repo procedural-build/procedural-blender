@@ -162,6 +162,9 @@ async def fetch_data(url, method='GET', callback=None, timeout=20, clear_cache_a
     handle the data.  So if the handler does some large operations such as making
     large/complex objects - then the UI will block during that step.
     '''
+    # The scene settings are only readable on the main thread
+    from procedural_compute.core.utils.secrets import sync_user
+    sync_user(login=True)
     # Clear the cache that holds the response data
     RESPONSE_CACHE[url] = None
     # Queue up the thread that will get the data

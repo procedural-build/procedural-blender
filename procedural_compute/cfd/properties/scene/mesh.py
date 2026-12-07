@@ -11,6 +11,11 @@ from procedural_compute.cfd.utils import foamCaseFiles, asciiSTLExport, mesh, fo
 import bpy
 
 
+def has_faces(obj):
+    """True for a mesh whose faces can be exported as a solid"""
+    return obj.type == "MESH" and len(obj.data.polygons) > 0
+
+
 class SCENE_PROPS_COMPUTE_CFDMesh(bpy.types.PropertyGroup):
     basic: bpy.props.BoolProperty(name="basicMesh", description="Basic Mesh", default=True)
     castellated: bpy.props.BoolProperty(name="Castellated Mesh", description="Castellated Mesh", default=True)
@@ -237,8 +242,20 @@ class SCENE_PROPS_COMPUTE_CFDMesh(bpy.types.PropertyGroup):
         special_names = ['cfdBoundingBox','cfdMeshKeepPoint', 'MinX', 'MaxX', 'MinY', 'MaxY', 'MinZ', 'MaxZ']
         return (obj.Compute.CFD.mesh.makeRefinementRegion or obj.Compute.CFD.mesh.makeCellSet) or (obj.name.split('.')[0] in special_names)
 
+    def surface_objects(self):
+        """Visible objects that can be part of the triangulated geometry
+
+        An empty, or a mesh with no faces (a floor plan outline, a boundary
+        line), cannot be written to the STL. Declaring one as a surface makes
+        snappyHexMesh stop with "Unknown region name".
+        """
+        return [
+            obj for obj in bpy.context.visible_objects
+            if has_faces(obj) and not self.exclude_object(obj)
+        ]
+
     def snappy_json(self):
-        objects = [o for o in bpy.context.visible_objects if not self.exclude_object(o)]
+        objects = self.surface_objects()
 
         # Make a dictionary for default surface properties
         default_surface_dict = {
@@ -266,7 +283,8 @@ class SCENE_PROPS_COMPUTE_CFDMesh(bpy.types.PropertyGroup):
                     'mode': o.Compute.CFD.mesh.refinementMode,
                     'levels': o.Compute.CFD.mesh.distanceLevels
                 }
-            } for o in bpy.context.visible_objects if o.Compute.CFD.mesh.makeRefinementRegion
+            } for o in bpy.context.visible_objects
+            if has_faces(o) and o.Compute.CFD.mesh.makeRefinementRegion
         ]
 
         # Overrides

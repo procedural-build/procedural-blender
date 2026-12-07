@@ -28,10 +28,12 @@ import procedural_compute.cfd.solvers
 from procedural_compute.core.utils.compute.exceptions import DoesNotExist, RequestError
 from procedural_compute.core.utils.compute.view import (
     delete_task_file,
+    load_by_ids,
     ensure_case_task,
     get_task_file,
     launch_task,
     list_project_tasks,
+    list_task_files,
     list_task_tree,
     put_task_file,
     sync_project_and_task,
@@ -41,9 +43,11 @@ from procedural_compute.core.utils.compute.view import (
 from .utils import (
     get_sets_from_objects,
     get_sets_from_selected,
+    set_name,
     color_object,
     color_vertices_from_face_attr,
-    set_face_probe_index,
+    face_probe_index_map,
+    set_face_probe_index_values,
     explode_polygons_to_mesh,
     parse_probe_file,
     probe_fields_from_columns,
@@ -62,6 +66,100 @@ def get_system_properties():
     project_id = _settings.project_id
     task_id = _settings.task_id
     return (project_id, task_id, control_properties, solver_properties, _settings)
+
+
+def resolve_local_task_dir(root, company_id="", task_id="", case_dir=""):
+    """Find a task folder under a local compute-runner work directory.
+
+    *root* may be the ``--work-dir`` root, its company folder, or the task
+    folder itself. The task folder is the one holding ``results/``, ``foam/``
+    and ``work/``, the same tree the file API serves.
+    """
+    root = os.path.normpath(os.path.expanduser(str(root or "")))
+    if not root or not os.path.isdir(root):
+        return ""
+
+    task_id = str(task_id or "").strip()
+    company_id = str(company_id or "").strip()
+    case_dir = str(case_dir or "").strip("/").replace("/", os.sep)
+
+    if task_id and os.path.basename(root) == task_id:
+        return root
+    if company_id and task_id:
+        path = os.path.join(root, company_id, task_id)
+        if os.path.isdir(path):
+            return path
+    if task_id:
+        path = os.path.join(root, task_id)
+        if os.path.isdir(path):
+            return path
+        for name in sorted(os.listdir(root)):
+            path = os.path.join(root, name, task_id)
+            if os.path.isdir(path):
+                return path
+    if case_dir and os.path.isdir(os.path.join(root, case_dir)):
+        return root
+    return ""
+
+
+def is_time_name(name):
+    """True for a time directory name, which is a number"""
+    try:
+        float(name)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def case_time_names(task_id, case_dir):
+    """The numeric time directories of a case, sorted"""
+    case_dir = str(case_dir or "").strip("/")
+    if not task_id or not case_dir:
+        return []
+    names = [
+        entry.get("file")
+        for entry in list_task_files(task_id, case_dir)
+        if entry.get("kind") == "dir" and is_time_name(entry.get("file"))
+    ]
+    return sorted(names, key=float)
+
+
+def is_wind_tunnel(task_id, case_dir):
+    """True when the case carries system/vwtDict, so its times are angles"""
+    case_dir = str(case_dir or "").strip("/")
+    if not task_id or not case_dir:
+        return False
+    return any(
+        entry.get("file") == "vwtDict"
+        for entry in list_task_files(task_id, "%s/system" % case_dir)
+        if entry.get("kind") == "file"
+    )
+
+
+def probe_commands(task_id, case_dir, times=None):
+    """The postProcessing commands for a case.
+
+    A wind tunnel keeps one time directory per angle, so every angle is
+    sampled; any other case only needs its latest time.
+    """
+    times = case_time_names(task_id, case_dir) if times is None else list(times)
+    if not times or not is_wind_tunnel(task_id, case_dir):
+        return ["!foamPostProcess -latestTime"]
+    return ["!foamPostProcess -time %s" % name for name in times]
+
+
+def probe_time_overrides(times):
+    """Function object time bounds so every angle writes what it samples.
+
+    The wind tunnel controlDict uses ``startFrom latestTime``, so the case's
+    begin time is its last angle. A function object starts at that begin time
+    by default, which leaves only the last angle written however many are
+    sampled.
+    """
+    values = [float(name) for name in times]
+    if not values:
+        return {}
+    return {"startTime": min(values), "endTime": max(values)}
 
 
 def launch_cfd_task(name, config, upload=None):
@@ -106,6 +204,10 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         _settings = bpy.context.scene.Compute.CFD.task
         return sync_project_and_task(_settings)
 
+    def load_ids(self, context):
+        """Open the task and project whose ids are typed in the panel"""
+        return load_by_ids(bpy.context.scene.Compute.CFD.task)
+
     def open_in_browser(self, context):
         auth = bpy.context.scene.Compute.auth
         _settings = bpy.context.scene.Compute.CFD.task
@@ -125,7 +227,9 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             ensure_case_task(settings)
         task_id = settings.task_id
 
-        geometry_objects = [obj for obj in bpy.context.visible_objects if not self._separate_stl(obj)]
+        # The same objects the snappy dict declares as surfaces: an outline or
+        # an empty has no solid to write, so it must not become a region.
+        geometry_objects = bpy.context.scene.Compute.CFD.mesh.surface_objects()
         geometry = io.StringIO()
         asciiSTLExport.writeObjectsToFile(geometry, objects=geometry_objects)
         geometry.seek(0)
@@ -324,20 +428,98 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
 
         return weather_file_path
 
-    def run_wind_thresholds(self, context):
+    def threshold_config(self, context):
+        """The thresholds from the panel, ready to send in a MagPy config"""
         control_properties = bpy.context.scene.Compute.CFD.control
+        try:
+            thresholds = json.loads(control_properties.thresholds or "[]")
+        except ValueError as err:
+            raise Exception(f"Thresholds are not valid JSON: {err}")
+        if not thresholds:
+            raise Exception("No thresholds set. Choose a preset in the Wind Threshold panel.")
+        return thresholds
+
+    def upload_epw_and_probes(self, context):
+        """Upload the weather file and the probe points the thresholds sample"""
+        self.upload_epw(context)
+        self.upload_probe_points(context, "foam")
+
+    def run_wind_thresholds(self, context):
+        """Count the hours over the thresholds of a solved wind tunnel
+
+        The windThresholds application reads the per-angle Utrans fields, so a
+        wind tunnel has to be solved in the task case first. With a probe
+        object set, only the probed points are written back: the case itself
+        stays on the task.
+        """
+        control_properties = bpy.context.scene.Compute.CFD.control
+        postproc_properties = bpy.context.scene.Compute.CFD.postproc
+
         epw_name = os.path.basename(bpy.path.abspath(control_properties.epw_file))
-        task = launch_cfd_task("WindThreshold", {
+        thresholds = self.threshold_config(context)
+
+        config = {
             "cmd": "run_wind_thresholds",
             "base_dir": ".",
-            "case_dir": "VWT",
+            "case_dir": postproc_properties.task_case_dir or "results/VWT",
+            "out_dir": control_properties.threshold_out_dir or "results/urbanComfort",
             "epw_file": f"weather/{epw_name}",
+            "thresholds": thresholds,
             "north_angle": control_properties.north_angle,
-            "patches": [obj.name for obj in bpy.context.selected_objects if obj.type == "MESH"],
-            "set_foam_patch_fields": False,
-            "cpus": [control_properties.threshold_cpus, 1, 1],
-        }, upload=lambda: self.upload_epw(context))
-        return task
+            "patch": control_properties.threshold_patch,
+            "offset": control_properties.threshold_offset,
+        }
+
+        # Sample the probe object (or the selected objects) when there is one,
+        # otherwise the ground patch is sampled and the fields are written into
+        # a copy of the mesh.
+        probe_sets = self.probe_sets(context, required=False)
+        if probe_sets:
+            config["sets"] = [
+                {"name": probe_set["name"], "file": self.probe_points_path(probe_set["name"], "foam")}
+                for probe_set in probe_sets
+            ]
+            logger.info(f"Wind thresholds at {len(config['sets'])} probe set(s): {[s['name'] for s in config['sets']]}")
+        else:
+            logger.info(f"Wind thresholds on patch {config['patch']} at {config['offset']} m")
+
+        logger.info(
+            f"Wind thresholds {[t['field'] for t in thresholds]} north {config['north_angle']} "
+            f"from {config['epw_file']} into {config['out_dir']}"
+        )
+
+        return launch_cfd_task(
+            "WindThreshold", config, upload=lambda: self.upload_epw_and_probes(context)
+        )
+
+    def local_task_dir(self):
+        """This task's folder on this machine, or "" when it is not local
+
+        compute-runner started with --work-dir writes each task into
+        <work-dir>/<company>/<task id>, which is the same tree the file API
+        serves. Reading the sampled files from it skips the round trip for
+        results the runner has just written here.
+        """
+        postproc_properties = bpy.context.scene.Compute.CFD.postproc
+        root = bpy.path.abspath(postproc_properties.local_work_dir or "").strip()
+        if not root:
+            return ""
+
+        path = resolve_local_task_dir(
+            root,
+            company_id=bpy.context.scene.Compute.auth.company_id,
+            task_id=bpy.context.scene.Compute.CFD.task.task_id,
+            case_dir=postproc_properties.task_case_dir,
+        )
+        if not path:
+            logger.warning(f"No local task folder found under {root}. Using the task instead.")
+        return path
+
+    def _require_task_id(self):
+        task_id = bpy.context.scene.Compute.CFD.task.task_id
+        if not task_id:
+            raise Exception("No task selected. Use CFD > Task > Get or Create first.")
+        return task_id
 
     def _task_files(self):
         task_id = bpy.context.scene.Compute.CFD.task.task_id
@@ -366,6 +548,37 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         ]
         logger.info(f"Got {len(mesh_files)} mesh files")
         self._delete_files(task_id, mesh_files)
+
+    def load_thresholds(self, context):
+        """Colour the probed objects with the wind threshold results
+
+        The windThresholds application writes one sampled file per hour window:
+        window 17 is the whole year and 1-16 are the Lawson seasons and times
+        of day. Each threshold holds the fraction of that window's hours above
+        the threshold speed, so the colour scale is fixed to 0-1 (0-100%).
+        """
+        postproc_properties = bpy.context.scene.Compute.CFD.postproc
+
+        attrs = {
+            "task_case_dir": postproc_properties.threshold_case_dir,
+            "probe_min_range": 0.0,
+            "probe_max_range": 1.0,
+        }
+        org_attrs = {key: getattr(postproc_properties, key) for key in attrs.keys()}
+        [setattr(postproc_properties, key, value) for key, value in attrs.items()]
+        try:
+            logger.info(
+                f"Loading wind thresholds from {postproc_properties.threshold_case_dir} "
+                f"window {postproc_properties.threshold_window} "
+                f"fields {postproc_properties.threshold_fields or 'all'}"
+            )
+            return self.load_probes(
+                context,
+                window=postproc_properties.threshold_window,
+                fields=postproc_properties.threshold_fields,
+            )
+        finally:
+            [setattr(postproc_properties, key, value) for key, value in org_attrs.items()]
 
     def probe_sets(self, context, required=True):
         """The objects to probe: the configured probe object, else the selection"""
@@ -425,18 +638,25 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
 
         probe = self.probe_config(context)
-        task = launch_cfd_task("probe", {
+        task_id = bpy.context.scene.Compute.CFD.task.task_id
+        case_dir = postproc_properties.task_case_dir
+        times = case_time_names(task_id, case_dir)
+
+        config = {
             "task_type": "cfd",
             "cmd": "pipeline",
-            "case_dir": postproc_properties.task_case_dir,
+            "case_dir": case_dir,
             "cpus": [8, 1, 1],
-            "commands": [
-                "write_sample_set",
-                "!foamPostProcess -latestTime",
-            ],
+            "commands": ["write_sample_set", *probe_commands(task_id, case_dir, times)],
             "fields": probe["fields"],
             "sets": probe["sets"],
-        }, upload=lambda: self.upload_probe_points(context, postproc_properties.task_case_dir))
+        }
+        if times:
+            config["overrides"] = probe_time_overrides(times)
+
+        task = launch_cfd_task(
+            "probe", config, upload=lambda: self.upload_probe_points(context, case_dir)
+        )
 
         if postproc_properties.auto_load_probes:
             wait_for_task(task)
@@ -457,14 +677,53 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             # Scale the values
             color_vertices_from_face_attr(obj, scale=scale, attr_name=attr_name)
 
-    def load_probe_file(self, context, filename=""):
-        """Download one sampled .xy file and colour the objects from it"""
+    def recolor_selected(self, context):
+        """Re-apply the chosen colour map to the selected results
+
+        The raw probe values and the range they were scaled with are stored on
+        the object, so the colours can be redrawn without loading the files
+        again.
+        """
+        postproc_properties = bpy.context.scene.Compute.CFD.postproc
+        attr_name = "probe_result"
+        colorscale = postproc_properties.color_scale
+
+        for obj in bpy.context.selected_objects:
+            if attr_name not in obj.data.attributes:
+                logger.warning(f"Object {obj.name} has no attribute '{attr_name}' set.  Skipping.")
+                continue
+            scale = [
+                obj.get("probe_scale_min", postproc_properties.probe_min_range),
+                obj.get("probe_scale_max", postproc_properties.probe_max_range),
+            ]
+            color_vertices_from_face_attr(
+                obj, scale=scale, attr_name=attr_name, colorscale=colorscale
+            )
+
+    def load_probe_file(self, context, filename="", fields=None, local_dir=None):
+        """Read one sampled .xy file and colour the objects from it
+
+        With *local_dir* the file is read from that folder on this machine,
+        otherwise it is downloaded from the task.
+        """
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
         (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
 
         path = filename.strip("/")
-        logger.info(f"Downloading probe results: {path}")
+        scale = [postproc_properties.probe_min_range, postproc_properties.probe_max_range]
 
+        if local_dir:
+            file_path = os.path.join(local_dir, path.replace("/", os.sep))
+            logger.info(f"Reading probe results from {file_path}")
+            with open(file_path, "r") as handle:
+                data = handle.read()
+            handle_probe_data(
+                path, data, scale=scale, fields=fields,
+                colorscale=postproc_properties.color_scale,
+            )
+            return None
+
+        logger.info(f"Downloading probe results: {path}")
         response = get_task_file(task_id, path)
         data = getattr(response, "read_content", None)
         if data is None:
@@ -472,36 +731,61 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             return None
 
         handle_probe_data(
-            f"/v1/task/{task_id}/file/{path}",
-            data,
-            scale=[postproc_properties.probe_min_range, postproc_properties.probe_max_range],
+            f"/v1/task/{task_id}/file/{path}", data, scale=scale, fields=fields,
+            colorscale=postproc_properties.color_scale,
         )
         return None
 
-    def load_probes(self, context):
+    def local_probe_files(self, local_dir, case_dir, window=None):
+        """Relative paths of the sampled .xy files under a local case folder"""
+        root = os.path.join(local_dir, case_dir.strip("/").replace("/", os.sep), "postProcessing")
+        if not os.path.isdir(root):
+            logger.warning(f"No probe results found under {root}. Run a probe first.")
+            return []
+
+        found = []
+        for folder, _dirs, files in os.walk(root):
+            for name in sorted(files):
+                if name.endswith(".xy"):
+                    path = os.path.join(folder, name)
+                    found.append(os.path.relpath(path, local_dir).replace(os.sep, "/"))
+        return filter_probe_files(sorted(found), window)
+
+    def load_probes(self, context, window=None, fields=None):
         """Download the sampled .xy files and colour the probed objects.
 
         OpenFOAM writes one file per sample set and time with a column per
         field, at <case>/postProcessing/<function>/<angle>[/<time>]/<set>.xy
+
+        *window* keeps only the files of those times (the hour windows of the
+        wind thresholds, or the angles of a wind tunnel) and *fields* keeps
+        only those fields, so a large result set can be loaded a part at a time.
         """
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
 
-        logger.info(f"Getting file list for task: {task_id}")
-        all_files = list_task_tree(task_id)
+        local_dir = self.local_task_dir()
+        if local_dir:
+            logger.info(f"Reading probe results from {local_dir}")
+            filenames = self.local_probe_files(local_dir, postproc_properties.task_case_dir, window=window)
+        else:
+            task_id = self._require_task_id()
 
-        prefix = f"{postproc_properties.task_case_dir}/postProcessing/"
-        filenames = [path for path in all_files if path.startswith(prefix) and path.endswith(".xy")]
+            logger.info(f"Getting file list for task: {task_id}")
+            all_files = list_task_tree(task_id)
+
+            prefix = f"{postproc_properties.task_case_dir}/postProcessing/"
+            filenames = [path for path in all_files if path.startswith(prefix) and path.endswith(".xy")]
+            filenames = filter_probe_files(filenames, window)
         #filenames = filenames[:1] # for debugging only
 
         if not filenames:
-            logger.warning(f"No probe results found under {prefix}. Run a probe first.")
+            logger.warning(f"No probe results found under {postproc_properties.task_case_dir}. Run a probe first.")
             return None
 
         logger.info(f"Got {len(filenames)} probe files: {filenames}")
 
         for filename in filenames:
-            self.load_probe_file(context, filename=filename)
+            self.load_probe_file(context, filename=filename, fields=fields, local_dir=local_dir)
 
         return None
 
@@ -517,14 +801,17 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         fetch_async(
             file_url,
             callback=handle_result_matrix_data,
-            callback_kwargs={"scale": [postproc_properties.probe_min_range, postproc_properties.probe_max_range]},
+            callback_kwargs={
+                "scale": [postproc_properties.probe_min_range, postproc_properties.probe_max_range],
+                "colorscale": postproc_properties.color_scale,
+            },
             timeout=600,
         )
         #test_async(url=file_url, callback=handle_probe_data)
 
     def load_field_result_matrices(self, context):
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
+        task_id = self._require_task_id()
 
         # We should first check the VWT folder and get all of the angles that are available
         logger.info(f"Getting file list for task: {task_id}")
@@ -590,12 +877,12 @@ def get_probe_file_names(file_url):
     return case_dir, angle, set_name
 
 
-def get_object_by_set_name(set_name):
+def get_object_by_set_name(name):
     """Find the Blender object a sample set was created from"""
     for obj in bpy.data.objects:
-        if formatObjectName(obj.name) == set_name:
+        if set_name(obj.name) == name:
             return obj
-    raise Exception(f"No object found for probe set: {set_name}")
+    raise Exception(f"No object found for probe set: {name}")
 
 
 def get_or_create_collection(parent_collection, name):
@@ -615,7 +902,8 @@ def get_or_create_collection_path(path: list):
     return collections
 
 
-def add_probe_result_object(case_dir, angle, object_name, field_name, values, points, field_type="vector", scale=[0, 5]):
+def add_probe_result_object(case_dir, angle, object_name, field_name, values, points,
+                            field_type="vector", scale=[0, 5], colorscale=None):
     """Copy the probed object, and colour the copy with the probed values"""
 
     target_object_name = f"{angle}-{object_name}-{field_name}"
@@ -635,11 +923,16 @@ def add_probe_result_object(case_dir, angle, object_name, field_name, values, po
     # Get the object from where these probes originated
     obj = get_object_by_set_name(object_name)
 
-    # Set the index of the points against the original object (used later to map result-matrices that don't have coordinates)
+    # Each angle samples a different set of points in a different order, so the
+    # point-to-face map has to follow this file's points, not a cached one.
     thread_lock.acquire()
     if not "probe_index" in obj.data.attributes:
         explode_polygons_to_mesh(obj)
-        set_face_probe_index(obj, points)
+    probe_indices = face_probe_index_map(obj, points)
+    # Keep an index on the source object for result matrices, whose files carry
+    # no coordinates and are mapped by face order
+    if not "probe_index" in obj.data.attributes:
+        set_face_probe_index_values(obj, probe_indices)
     thread_lock.release()
 
     # Copy the base object (and mesh) and link to the target collection
@@ -655,11 +948,60 @@ def add_probe_result_object(case_dir, angle, object_name, field_name, values, po
     # Ensure that this new object is exploded
     explode_polygons_to_mesh(target_object)
 
+    # Map this file's values onto the faces before colouring
+    set_face_probe_index_values(target_object, probe_indices)
+
     # Color the object
-    color_object(target_object, values, points=points, scale=scale)
+    color_object(target_object, values, points=points, scale=scale, colorscale=colorscale)
 
 
-def handle_probe_data(file_url, data, scale=[0, 5]):
+def probe_row_value(row, component_indices):
+    """One sampled row as a vector, a scalar padded so every value is a Vector"""
+    components = [row[index] for index in component_indices]
+    return Vector(components) if len(components) > 1 else Vector([components[0], 0, 0])
+
+
+def probe_field_type(component_indices):
+    return "vector" if len(component_indices) > 1 else "scale"
+
+
+def probe_field_names(fields):
+    """The field names to load, from the panel or from a call argument"""
+    if isinstance(fields, str) or not fields:
+        return [name.strip() for name in str(fields or "").split(",") if name.strip()]
+    return list(fields)
+
+
+def probe_fields_to_load(columns, fields=None):
+    """The ``(name, column indices)`` pairs that *fields* asks for"""
+    wanted = probe_field_names(fields)
+    return [
+        (field_name, component_indices)
+        for (field_name, component_indices) in probe_fields_from_columns(columns)
+        if not wanted or field_name in wanted
+    ]
+
+
+def filter_probe_files(filenames, window=None):
+    """Keep the sampled files whose path holds one of the *window* folders
+
+    A wind tunnel writes <case>/postProcessing/<function>/<angle>/..., the wind
+    thresholds <case>/postProcessing/<set>/<window>/..., so a window is one of
+    the folders between postProcessing and the file.
+    """
+    wanted = [w.strip() for w in str(window or "").split(",") if w.strip()]
+    if not wanted:
+        return list(filenames)
+    return [path for path in filenames if any(f"/{w}/" in f"/{path}/" for w in wanted)]
+
+
+def handle_probe_data(file_url, data, scale=[0, 5], fields=None, colorscale=None):
+    """Colour the probe objects from one sampled file.
+
+    Every probe point keeps its own sample. Utrans already holds the velocity
+    in the model's axes, so the values are passed straight through, whatever
+    the angle of the case they were sampled from.
+    """
     lines = data.splitlines()
     logger.info(f"GOT DATA FOR {file_url} with {len(lines)} lines.")
 
@@ -673,19 +1015,21 @@ def handle_probe_data(file_url, data, scale=[0, 5]):
         return None
 
     points = [row[:3] for row in rows]
-
-    for (field_name, component_indices) in probe_fields_from_columns(columns):
-        values = []
-        for row in rows:
-            components = [row[index] for index in component_indices]
-            values.append(Vector(components) if len(components) > 1 else Vector([components[0], 0, 0]))
-
-        field_type = "vector" if len(component_indices) > 1 else "scale"
+    for (field_name, component_indices) in probe_fields_to_load(columns, fields):
         add_probe_result_object(
-            case_dir, angle, object_name, field_name, values, points, field_type=field_type, scale=scale
+            case_dir,
+            angle,
+            object_name,
+            field_name,
+            [probe_row_value(row, component_indices) for row in rows],
+            points,
+            field_type=probe_field_type(component_indices),
+            scale=scale,
+            colorscale=colorscale,
         )
 
     return None
+
 
 def get_matrix_result_object_field_names(file_url):
     url_parts = [i for i in file_url.split("/") if i]
@@ -702,7 +1046,7 @@ def _to(value, _type=float, error_value=None):
         return error_value if error_value is not None else value
     return value
 
-def handle_result_matrix_data(file_url, data, scale=[0, 5]):
+def handle_result_matrix_data(file_url, data, scale=[0, 5], colorscale=None):
     from mathutils import Vector
     lines = data.splitlines()
     logger.info(f"GOT DATA FOR {file_url} with {len(lines)} lines.")
@@ -741,7 +1085,7 @@ def handle_result_matrix_data(file_url, data, scale=[0, 5]):
         logger.info(f"Copied object {obj.name} to {target_object.name} in collection {target_collection.name}")
 
         # Color the object
-        color_object(target_object, values, scale=scale)
+        color_object(target_object, values, scale=scale, colorscale=colorscale)
 
 def get_sample_files_set(s):
     name = s.get("name")

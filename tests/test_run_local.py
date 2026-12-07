@@ -13,14 +13,18 @@ from procedural_compute.core.utils.compute import view
 
 
 class _Settings:
-    def __init__(self, run_local: bool, task_id: str = "") -> None:
+    def __init__(self, run_local: bool, task_id: str = "", task_name: str = "demo") -> None:
         self.run_local = run_local
         self.instance_type = "c7i.2xlarge"
         self.num_nodes = 1
         self.max_runtime_minutes = 30
-        self.task_name = "demo"
+        self.task_name = task_name
         self.task_id = task_id
         self.task_data = ""
+        self.project_name = "Demos"
+        self.project_number = ""
+        self.project_id = "proj-1"
+        self.project_data = ""
 
 
 def _route(user: MagicMock) -> list:
@@ -49,6 +53,7 @@ class LocalTargetTests(unittest.TestCase):
         with (
             patch.object(view, "ensure_project", return_value={"project_id": "proj-1"}),
             patch.object(view, "_user", return_value=user),
+            patch.object(view, "find_named_task", side_effect=view.DoesNotExist("none")),
             patch.object(view, "store_task"),
         ):
             view.launch_task(settings, "demo", {"cmd": "wind_tunnel"})
@@ -149,6 +154,62 @@ class LocalTargetTests(unittest.TestCase):
         self.assertTrue(calls[1][1].endswith("/v1/task/tid-1/config"))
         self.assertIn("/files-ready", calls[2][1])
 
+
+    def test_a_reloaded_file_reuses_the_local_task_by_name(self) -> None:
+        """No stored id must not create a second task with the same name"""
+        user = MagicMock()
+        user.request.side_effect = [
+            {"task_id": "tid-1", "name": "demo", "status": "COMPLETED", "target": "local"},
+            {"task_id": "tid-1", "status": "QUEUED", "target": "local"},
+            {"task_id": "tid-1", "status": "CLAIMABLE", "target": "local"},
+        ]
+        settings = _Settings(True, task_name="demo")
+        with (
+            patch.object(view, "ensure_project", return_value={"project_id": "proj-1"}),
+            patch.object(view, "_user", return_value=user),
+            patch.object(
+                view,
+                "find_named_task",
+                return_value={"task_id": "tid-1", "name": "demo", "target": "local", "status": "COMPLETED"},
+            ),
+            patch.object(view, "store_task"),
+        ):
+            view.launch_task(settings, "probe", {"cmd": "pipeline"})
+
+        calls = _route(user)
+        self.assertFalse(any(url.endswith("/task") and method == "POST" for method, url, _d in calls))
+        self.assertTrue(any(url.endswith("/v1/task/tid-1/requeue") for _m, url, _d in calls))
+
+    def test_duplicate_task_names_are_reported_with_the_ids(self) -> None:
+        tasks = [
+            {"task_id": "tid-1", "name": "demo", "submitted_at": "2026-01-01"},
+            {"task_id": "tid-2", "name": "demo", "submitted_at": "2026-01-02"},
+        ]
+        with (
+            patch.object(view, "list_project_tasks", return_value=[{"task_id": "tid-1"}, {"task_id": "tid-2"}]),
+            patch.object(view, "get_task", side_effect=tasks),
+        ):
+            with self.assertRaises(view.MultipleObjectsReturned) as error:
+                view.find_named_task("proj-1", "demo")
+
+        self.assertIn("tid-1", str(error.exception))
+        self.assertIn("tid-2", str(error.exception))
+        self.assertIn("Load IDs", str(error.exception))
+
+    def test_load_by_ids_fills_the_panel_from_a_task_id(self) -> None:
+        settings = _Settings(True, task_id="tid-9")
+        task = {"task_id": "tid-9", "name": "VWT - Basic", "project_id": "proj-9", "target": "local"}
+        project = {"project_id": "proj-9", "name": "Demos - Blender", "number": 67}
+        with (
+            patch.object(view, "get_task", return_value=task),
+            patch.object(view, "list_projects", return_value=[project]),
+        ):
+            view.load_by_ids(settings)
+
+        self.assertEqual(settings.task_name, "VWT - Basic")
+        self.assertEqual(settings.task_id, "tid-9")
+        self.assertEqual(settings.project_id, "proj-9")
+        self.assertEqual(settings.project_name, "Demos - Blender")
 
     def test_wait_for_task_retries_a_gateway_error(self) -> None:
         """A 500 from the gateway while polling must not stop the wait."""

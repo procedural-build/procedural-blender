@@ -70,7 +70,8 @@ class GenericViewSet():
 
 
 def _user():
-    return USER[0]
+    from ..secrets import sync_user
+    return sync_user(login=True)
 
 
 def run_params(settings):
@@ -115,7 +116,11 @@ def patch_project(project_id, **fields):
 def find_or_create_project(name, number=None):
     matches = [project for project in list_projects() if project.get("name") == name]
     if len(matches) > 1:
-        raise MultipleObjectsReturned("More than one project is named %s" % name)
+        raise MultipleObjectsReturned(
+            "More than one project is named %s (%s). Enter one project ID in the "
+            "Task panel and press Load IDs"
+            % (name, ", ".join(project.get("project_id", "") for project in matches))
+        )
     project = matches[0] if matches else create_project(name)
     if number is not None and str(project.get("number") or "") != str(number):
         project = patch_project(project["project_id"], number=str(number))
@@ -180,7 +185,11 @@ def find_named_task(project_id, name):
         if task.get("name") == name:
             found.append(task)
     if len(found) > 1:
-        raise MultipleObjectsReturned("More than one task is named %s" % name)
+        raise MultipleObjectsReturned(
+            "More than one task is named %s (%s). Enter the task ID you want in the "
+            "Task panel and press Load IDs"
+            % (name, ", ".join(task.get("task_id", "") for task in found))
+        )
     if not found:
         raise DoesNotExist("No task named %s" % name)
     found.sort(key=lambda task: task.get("submitted_at") or "")
@@ -333,6 +342,50 @@ def reusable_task(settings):
     return task
 
 
+def reusable_named_task(settings, project_id, name):
+    """A local task already stored under *name*, so a run reuses its case.
+
+    Reloading a blend file drops the stored task id, and submitting again would
+    create a second task with the same name. Two tasks can share a name, so the
+    lookup raises instead of guessing; the panel task id then picks one.
+    """
+    if not name or run_params(settings)["target"] != "local":
+        return None
+    try:
+        task = find_named_task(project_id, name)
+    except DoesNotExist:
+        return None
+    if str(task.get("target") or "") != "local":
+        return None
+    return task
+
+
+def load_by_ids(settings):
+    """Fill the panel from the task id, or the project id, typed into it.
+
+    Duplicate names make the name lookups ambiguous, so both ids can be entered
+    by hand. A task id wins and also selects the project it belongs to.
+    """
+    task_id = (getattr(settings, "task_id", "") or "").strip()
+    project_id = (getattr(settings, "project_id", "") or "").strip()
+
+    if task_id:
+        task = get_task(task_id)
+        store_task(settings, task)
+        project_id = str(task.get("project_id") or task.get("pid") or "") or project_id
+
+    if project_id:
+        project = next(
+            (item for item in list_projects() if item.get("project_id") == project_id),
+            None,
+        )
+        if project is not None:
+            store_project(settings, project)
+        else:
+            settings.project_id = project_id
+    return settings
+
+
 def ensure_case_task(settings, name="geometry", task_type="cfd"):
     """Create the local case task when there is none, without queueing a run.
 
@@ -381,6 +434,8 @@ def launch_task(settings, name, config, task_type="cfd", upload=None):
     params = run_params(settings)
     case_name = (getattr(settings, "task_name", "") or "").strip() or name
     task = reusable_task(settings)
+    if task is None:
+        task = reusable_named_task(settings, project["project_id"], case_name)
     if task is not None:
         prepared = prepare_magpy_config(task["task_id"], config, params["num_nodes"], params["target"])
         if _awaiting_files(task):

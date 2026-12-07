@@ -146,8 +146,15 @@ class User():
             headers["Authorization"] = "Bearer %s" % self.token
         gateway = not self._is_accounts_path(url)
         if gateway and include_auth:
+            if not self.token:
+                raise Exception(
+                    "Sign in before calling the compute API. Use Properties > Scene > "
+                    "Procedural Compute Scene Settings > Authentication > Login"
+                )
             if not self.company_id:
-                raise Exception("Set a company id before calling the compute API")
+                raise Exception(
+                    "Set a company id in the Authentication panel before calling the compute API"
+                )
             headers["X-Company-Id"] = self.company_id
         return headers
 
