@@ -26,6 +26,19 @@ class SCENE_PROPS_COMPUTE_CFD_Task(bpy.types.PropertyGroup):
     num_nodes: bpy.props.IntProperty(name="Nodes", default=1, min=1, description="Fleet size, including the master")
     max_runtime_minutes: bpy.props.IntProperty(name="Max minutes", default=60, min=1, description="Runtime cap used to reserve credits")
     run_local: bpy.props.BoolProperty(name="Run locally", default=False, description="Run the solve on this machine with compute-runner")
+    skip_unchanged: bpy.props.BoolProperty(
+        name="Skip unchanged", default=True,
+        description="Only upload files whose size changed since the last upload",
+    )
+
+    # Saved with the file so a reload can re-attach to a run it did not start
+    last_job_kind: bpy.props.StringProperty(name="Last job", default='', description="Kind of the last submitted job")
+    last_job_task_id: bpy.props.StringProperty(name="Last job task", default='', description="Task the last job followed")
+    last_job_started: bpy.props.StringProperty(name="Last job started", default='', description="When the last job was started")
+    resume_monitor: bpy.props.BoolProperty(
+        name="Follow runs on load", default=True,
+        description="After opening the file, keep monitoring a task that is still running",
+    )
 
     @property
     def ids(self):
@@ -48,6 +61,8 @@ class SCENE_PROPS_COMPUTE_CFD_Task(bpy.types.PropertyGroup):
         split.column().prop(self, "num_nodes")
         split.column().prop(self, "max_runtime_minutes")
         L.row().prop(self, "run_local")
+        L.row().prop(self, "skip_unchanged")
+        L.row().prop(self, "resume_monitor")
 
         L.row().operator("scene.compute_operators_cfd", text="Get or Create").command = "get_or_create_project_and_task"
         L.row().operator("scene.compute_operators_cfd", text="Load IDs").command = "load_ids"

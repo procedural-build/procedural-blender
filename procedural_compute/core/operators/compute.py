@@ -7,16 +7,19 @@
 ###########################################################
 
 
-from procedural_compute.core.utils.compute.view import load_by_ids, sync_project_and_task
-from procedural_compute.core.utils.compute.auth import USER
-from procedural_compute.core.utils.secrets import secure_login
 import bpy
-import os
-import json
 import logging
-import time
+
+from procedural_compute.core import jobs
+from procedural_compute.core.utils.compute.auth import guard_main_thread_io
 
 logger = logging.getLogger(__name__)
+
+
+def _cfd_jobs():
+    """Imported lazily: core must not depend on cfd at import time."""
+    from procedural_compute.cfd import jobs as cfd_jobs
+    return cfd_jobs
 
 
 def get_system_properties():
@@ -24,6 +27,11 @@ def get_system_properties():
     project_id = _settings.project_id
     task_id = _settings.task_id
     return (project_id, task_id, _settings)
+
+
+def _settings(scene):
+    """A plain snapshot of the core task panel."""
+    return jobs.from_scene(scene, panel=scene.Compute.task)
 
 
 class SCENE_OT_COMPUTE_CORE(bpy.types.Operator):
@@ -37,43 +45,47 @@ class SCENE_OT_COMPUTE_CORE(bpy.types.Operator):
     def execute(self, context):
         if hasattr(self, self.command):
             c = getattr(self, self.command)
-            c()
+            with guard_main_thread_io():
+                c()
         else:
             logger.info(self.command + ": Attribute not found!")
         return {'FINISHED'}
 
     def invoke(self, context, event):
-        self.execute(context)
-        return {'FINISHED'}
+        return self.execute(context)
 
     def login(self):
-        """ Login user with provided details OR credentials from environment variables
-        """
-        secure_login()
+        """Sign in with the panel credentials, or environment variables"""
+        scene = bpy.context.scene
+        cfd_jobs = _cfd_jobs()
+        plan = cfd_jobs.login_plan(scene.Compute.auth, _settings(scene), panel="core")
+        cfd_jobs.submit_meta("Signing in", plan)
 
     def refresh(self):
-        """ """
-        _settings = bpy.context.scene.Compute.auth
-        logger.info(f"REFRESHING USER TOKEN: {USER[0].token}")
-        USER[0].company_id = _settings.company_id
-        USER[0].refresh_token()
-        _settings.access_token = USER[0].token
-        exp_time = USER[0].token_exp_time
-        _settings.expire_time = "" if exp_time is None else "%.02f" % exp_time
+        """Refresh the access token on a worker; the panel updates on finish"""
+        scene = bpy.context.scene
+        cfd_jobs = _cfd_jobs()
+        plan = cfd_jobs.refresh_plan(scene.Compute.auth, _settings(scene), panel="core")
+        cfd_jobs.submit_meta("Refreshing session", plan)
 
     def get_or_create_project_and_task(self):
-        _settings = bpy.context.scene.Compute.task
-        return sync_project_and_task(_settings)
+        scene = bpy.context.scene
+        cfd_jobs = _cfd_jobs()
+        plan = cfd_jobs.MetaPlan(settings=_settings(scene), operation="sync", panel="core")
+        return cfd_jobs.submit_meta("Finding project and task", plan)
 
     def load_ids(self):
         """Open the task and project whose ids are typed in the panel"""
-        return load_by_ids(bpy.context.scene.Compute.task)
+        scene = bpy.context.scene
+        cfd_jobs = _cfd_jobs()
+        plan = cfd_jobs.MetaPlan(settings=_settings(scene), operation="load_ids", panel="core")
+        return cfd_jobs.submit_meta("Loading ids", plan)
 
     def open_in_browser(self):
         auth = bpy.context.scene.Compute.auth
-        _settings = bpy.context.scene.Compute.task
+        _task = bpy.context.scene.Compute.task
         host = auth.host.rstrip("/")
-        task_id = _settings.task_id
+        task_id = _task.task_id
         url = f"{host}/v1/task/{task_id}" if task_id else f"{host}/v1/project"
         bpy.ops.wm.url_open(url=url)
 

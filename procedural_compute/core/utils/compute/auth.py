@@ -11,8 +11,10 @@ from urllib import request as Req
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode
 import base64
+import contextlib
 import json
 import logging
+import threading
 from datetime import datetime, timezone
 
 from .exceptions import RequestError
@@ -20,6 +22,34 @@ from .exceptions import RequestError
 logger = logging.getLogger(__name__)
 
 _ACCOUNTS_PREFIXES = ("/api/session", "/api/me", "/api/companies", "/api/login")
+
+DEFAULT_TIMEOUT = 30       # metadata, polling and deletes
+UPLOAD_TIMEOUT = 300       # file PUTs and downloads
+
+_operator_depth = 0
+_operator_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def guard_main_thread_io():
+    """Refuse gateway calls from an operator on the main thread.
+
+    The guard is entered for the duration of a button press. Preparing a
+    request (reading properties, exporting an STL) is main-thread work;
+    sending it is not, so a gateway call made from here is a bug.
+    """
+    global _operator_depth
+    with _operator_lock:
+        _operator_depth += 1
+    try:
+        yield
+    finally:
+        with _operator_lock:
+            _operator_depth -= 1
+
+
+def _forbidden_on_main_thread():
+    return _operator_depth > 0 and threading.current_thread() is threading.main_thread()
 
 
 def printJSON(pyObj):
@@ -120,6 +150,20 @@ class User():
         self._access_token = ""
         self._refresh_token = ""
 
+    def clone(self):
+        """An independent copy for one job, so token refresh does not race."""
+        other = User(
+            self.username,
+            self.password,
+            host=self.host_url,
+            accounts_host=self.accounts_url,
+            company_id=self.company_id,
+        )
+        other.memberships = [dict(item) for item in self.memberships]
+        other._access_token = self._access_token
+        other._refresh_token = self._refresh_token
+        return other
+
     def _is_accounts_path(self, url):
         return url.startswith(_ACCOUNTS_PREFIXES)
 
@@ -171,7 +215,8 @@ class User():
                 response.read_content = content
             return response
 
-    def _send(self, method, url, data=None, query_params=None, extra_headers=None, raw=False, include_auth=True):
+    def _send(self, method, url, data=None, query_params=None, extra_headers=None, raw=False,
+              include_auth=True, timeout=None):
         full_url = self._full_url(url, query_params)
         headers = self._headers(url, extra_headers, raw, include_auth)
         body = data
@@ -192,13 +237,15 @@ class User():
         })
 
         request = Req.Request(full_url, method=method, data=body, headers=headers)
+        timeout = DEFAULT_TIMEOUT if timeout is None else timeout
         try:
-            self.last_response = Req.urlopen(request)
+            self.last_response = Req.urlopen(request, timeout=timeout)
         except HTTPError as err:
             msg = _error_message(err.read().decode("utf-8", errors="replace"))
             logger.info(msg)
             self.last_response = None
-            raise RequestError(msg, err.code) from err
+            retry_after = err.headers.get("Retry-After") if err.headers else None
+            raise RequestError(msg, err.code, retry_after=retry_after) from err
         return self._read_body(self.last_response)
 
     def get_token(self):
@@ -254,8 +301,15 @@ class User():
         logger.info("Refreshed token. Expires in %s seconds." % self.token_exp_time)
         return self.token
 
-    def request(self, method, url, data=None, query_params=None, extra_headers=None, raw=False):
-        if not self._is_accounts_path(url):
+    def request(self, method, url, data=None, query_params=None, extra_headers=None, raw=False,
+                timeout=None):
+        accounts = self._is_accounts_path(url)
+        if not accounts and _forbidden_on_main_thread():
+            raise RuntimeError(
+                "Gateway request [%s] %s was made on Blender's main thread. "
+                "Run it in a job (procedural_compute.core.jobs) instead." % (method, url)
+            )
+        if not accounts:
             self.refresh_token()
         return self._send(
             method,
@@ -265,6 +319,7 @@ class User():
             extra_headers=extra_headers,
             raw=raw,
             include_auth=True,
+            timeout=timeout,
         )
 
     def show_log(self, n=1, ids=None, methods=None):

@@ -7,38 +7,29 @@
 ###########################################################
 
 
-from multiprocessing.sharedctypes import Value
 import bpy
 import os
 import csv
 import json
 import io
 import re
-import time
 
 from mathutils import Vector
 
-from procedural_compute.cfd.utils import foamCaseFiles, asciiSTLExport, mesh, foamUtils
-from procedural_compute.cfd.utils.foamUtils import formatObjectName
-from procedural_compute.core.utils import subprocesses, fileUtils, threads, to_json
-from procedural_compute.core.utils.subprocesses import waitSTDOUT
-from procedural_compute.core.utils.secrets import secure_login
+from procedural_compute.cfd.utils import asciiSTLExport, foamUtils
 import procedural_compute.cfd.solvers
 
+from procedural_compute.core import jobs
+from procedural_compute.core.jobs.transfer import TransferItem
+from procedural_compute.core.utils.compute.auth import guard_main_thread_io
 from procedural_compute.core.utils.compute.exceptions import DoesNotExist, RequestError
 from procedural_compute.core.utils.compute.view import (
-    delete_task_file,
-    load_by_ids,
-    ensure_case_task,
     get_task_file,
-    launch_task,
-    list_project_tasks,
     list_task_files,
     list_task_tree,
     put_task_file,
-    sync_project_and_task,
-    wait_for_task,
 )
+from procedural_compute.cfd import jobs as cfd_jobs
 
 from .utils import (
     get_sets_from_objects,
@@ -58,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 from threading import Lock
 thread_lock = Lock()
+
 
 def get_system_properties():
     _settings = bpy.context.scene.Compute.CFD.task
@@ -189,14 +181,22 @@ def probe_time_overrides(times):
     return {"startTime": min(values), "endTime": max(values)}
 
 
-def launch_cfd_task(name, config, upload=None):
-    """Start a CFD run and write its MagPy config.json.
+def download_text(task_id, path):
+    """One task file as text. Worker threads only."""
+    response = get_task_file(task_id, path)
+    data = getattr(response, "read_content", None)
+    if data is None:
+        data = response
+    if isinstance(data, (bytes, bytearray)):
+        data = data.decode("utf-8", errors="replace")
+    return data
 
-    The task is reused across the mesh, solver and control steps so that the
-    case directory accumulates the files each step writes.
-    """
-    settings = bpy.context.scene.Compute.CFD.task
-    return launch_task(settings, name, config, task_type="cfd", upload=upload)
+
+def local_text(local_dir, path):
+    """One file from a local case folder as text. Worker threads only."""
+    file_path = os.path.join(local_dir, path.replace("/", os.sep))
+    with open(file_path, "r") as handle:
+        return handle.read()
 
 
 class SCENE_OT_cfdOperators(bpy.types.Operator):
@@ -205,35 +205,67 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
     bl_description = "Compute CFD Operations"
 
     command: bpy.props.StringProperty(name="Command", description="parse String", default="")
+    job_id: bpy.props.StringProperty(name="Job ID", description="Job to act on", default="")
+    cancel_server: bpy.props.BoolProperty(
+        name="Also cancel the task", default=False,
+        description="Destroy the run on the server, not just stop following it",
+    )
+
+    # Gateway I/O never runs inside execute(); these clean commands are
+    # destructive, so they ask first and the job itself stays non-interactive.
+    CONFIRM_COMMANDS = {"clean_task", "clean_processor_dirs", "clean_mesh_files"}
+
+    def draw(self, context):
+        if self.command == "cancel_job" and self.cancel_server:
+            self.layout.label(text="Also destroy the run on the server?")
+            self.layout.label(text="This stops the job and cannot be undone.")
+        else:
+            self.layout.label(text="Delete files from the task? This cannot be undone.")
 
     def execute(self, context):
         if hasattr(self, self.command):
             logger.info(f"\n\n###### EXECUTING CFD OPERATION: {self.command} ######\n")
-            getattr(self, self.command)(context)
+            with guard_main_thread_io():
+                getattr(self, self.command)(context)
         else:
             logger.info(f"{self.command}: Attribute not found!")
         return{'FINISHED'}
 
     def invoke(self, context, event):
-        self.execute(context)
-        return{'FINISHED'}
+        if self.command in self.CONFIRM_COMMANDS:
+            return context.window_manager.invoke_props_dialog(self, width=420)
+        if self.command == "cancel_job" and self.cancel_server:
+            return context.window_manager.invoke_props_dialog(self, width=420)
+        return self.execute(context)
+
+    # -- session -----------------------------------------------------------
 
     def login(self, context):
-        """ Login user with provided details OR credentials from environment variables
-        """
-        secure_login()
+        """Sign in from the panel, or from the environment variables"""
+        plan = cfd_jobs.login_plan(
+            bpy.context.scene.Compute.auth, jobs.from_scene(context.scene)
+        )
+        return cfd_jobs.submit_meta("Signing in", plan)
 
     def refresh(self, context):
-        """ """
-        bpy.ops.scene.compute_operators_core(command="refresh")
+        """Refresh the access token without blocking the UI"""
+        plan = cfd_jobs.refresh_plan(
+            bpy.context.scene.Compute.auth, jobs.from_scene(context.scene)
+        )
+        return cfd_jobs.submit_meta("Refreshing session", plan)
 
     def get_or_create_project_and_task(self, context):
-        _settings = bpy.context.scene.Compute.CFD.task
-        return sync_project_and_task(_settings)
+        plan = cfd_jobs.MetaPlan(
+            settings=jobs.from_scene(context.scene), operation="sync",
+        )
+        return cfd_jobs.submit_meta("Finding project and task", plan)
 
     def load_ids(self, context):
         """Open the task and project whose ids are typed in the panel"""
-        return load_by_ids(bpy.context.scene.Compute.CFD.task)
+        plan = cfd_jobs.MetaPlan(
+            settings=jobs.from_scene(context.scene), operation="load_ids",
+        )
+        return cfd_jobs.submit_meta("Loading ids", plan)
 
     def open_in_browser(self, context):
         auth = bpy.context.scene.Compute.auth
@@ -243,96 +275,195 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         url = f"{host}/v1/task/{task_id}" if task_id else f"{host}/v1/project"
         bpy.ops.wm.url_open(url=url)
 
-    def upload_case_and_probes(self, context):
-        """Upload the geometry and the probe points before a run"""
-        self.upload_geometry(context)
-        self.upload_probe_points(context, "foam")
+    # -- jobs box ----------------------------------------------------------
 
-    def upload_geometry(self, context):
-        settings = bpy.context.scene.Compute.CFD.task
-        if not settings.task_id:
-            ensure_case_task(settings)
-        task_id = settings.task_id
+    def cancel_job(self, context):
+        """Stop following a job; optionally cancel the run on the server"""
+        return jobs.cancel(self.job_id, server=bool(self.cancel_server))
 
-        # The same objects the snappy dict declares as surfaces: an outline or
-        # an empty has no solid to write, so it must not become a region.
+    def dismiss_job(self, context):
+        return jobs.dismiss(self.job_id)
+
+    # -- prepared upload payloads -----------------------------------------
+
+    def _force_upload(self):
+        _settings = bpy.context.scene.Compute.CFD.task
+        return not bool(getattr(_settings, "skip_unchanged", True))
+
+    def prepare_geometry_items(self, context):
+        """The main STL plus one STL per refinement region, as payloads."""
         geometry_objects = bpy.context.scene.Compute.CFD.mesh.surface_objects()
         geometry = io.StringIO()
         asciiSTLExport.writeObjectsToFile(geometry, objects=geometry_objects)
-        geometry.seek(0)
+        data = geometry.getvalue()
         logger.info("Cast geometry to STL format")
-
-        response = put_task_file(
-            task_id,
-            "foam/constant/triSurface/cfdGeom.stl",
-            geometry.read().encode("utf8"),
-        )
-
-        self.upload_separate_surfaces(context)
-
-        return response
+        items = [TransferItem(
+            path="foam/constant/triSurface/cfdGeom.stl",
+            size=len(data.encode("utf8")),
+            payload=data,
+        )]
+        items.extend(self.prepare_separate_items(context))
+        return items
 
     def _separate_stl(self, obj):
         return obj.Compute.CFD.mesh.makeRefinementRegion or obj.Compute.CFD.mesh.makeCellSet
 
-    def _has_cellsets(self):
-        cellset_objects = [obj for obj in bpy.context.visible_objects if obj.Compute.CFD.mesh.makeCellSet]
-        return True if cellset_objects else False
-
-    def upload_separate_surfaces(self, context):
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
+    def prepare_separate_items(self, context):
         logger.info("Writing refinement regions")
-        separate_objects = [obj for obj in bpy.context.visible_objects if self._separate_stl(obj)]
-        for obj in separate_objects:
+        items = []
+        for obj in [obj for obj in bpy.context.visible_objects if self._separate_stl(obj)]:
             name = foamUtils.formatObjectName(obj.name)
-            logger.info(f" - Writing separate stl region: {name}")
             geometry = io.StringIO()
-            asciiSTLExport.writeObjectsToFile(geometry, objects = [obj])
-            geometry.seek(0)
-            logger.info(" -- Cast refinement regions and cell sets to STL format")
-            response = put_task_file(
-                task_id,
-                f"foam/constant/triSurface/{name}.stl",
-                geometry.read().encode("utf8"),
-            )
+            asciiSTLExport.writeObjectsToFile(geometry, objects=[obj])
+            data = geometry.getvalue()
+            logger.info(f" - Writing separate stl region: {name}")
+            items.append(TransferItem(
+                path=f"foam/constant/triSurface/{name}.stl",
+                size=len(data.encode("utf8")),
+                payload=data,
+            ))
+        return items
 
-    def upload_setset(self, context):
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        cellset_objects = [obj for obj in bpy.context.visible_objects if obj.Compute.CFD.mesh.makeCellSet]
+    def prepare_setset_items(self, context):
+        cellset_objects = [
+            obj for obj in bpy.context.visible_objects if obj.Compute.CFD.mesh.makeCellSet
+        ]
         if not cellset_objects:
-            return None
-
+            return []
         setset_str = ""
         for obj in cellset_objects:
             name = foamUtils.formatObjectName(obj.name)
-            setset_str += f'cellSet {name} new surfaceToCell "constant/triSurface/{name}.stl" ((0 0 0)) true true false 0 0\n'
-
-            logger.info(f" - Writing separate setSet file:\n\n {setset_str}")
-            response = put_task_file(
-                task_id,
-                "foam/cellSets.setSet",
-                setset_str.encode("utf8"),
+            setset_str += (
+                f'cellSet {name} new surfaceToCell "constant/triSurface/{name}.stl" '
+                f'((0 0 0)) true true false 0 0\n'
             )
+        return [TransferItem(
+            path="foam/cellSets.setSet",
+            size=len(setset_str.encode("utf8")),
+            payload=setset_str,
+        )]
+
+    def prepare_probe_items(self, context, case_dir="foam"):
+        items = []
+        for probe_set in self.probe_sets(context, required=False):
+            name = probe_set.get("name")
+            path = self.probe_points_path(name, case_dir)
+            data = points_to_bytes(probe_set["points"])
+            logger.info(f"Prepared {len(probe_set['points'])} probe points for {name} to {path}")
+            items.append(TransferItem(path=path, size=len(data), payload=data))
+        return items
+
+    def prepare_epw_items(self, context=None):
+        epw_file = resolve_epw_path()
+        return [TransferItem(
+            path=f"weather/{os.path.basename(epw_file)}",
+            size=os.path.getsize(epw_file),
+            source=epw_file,
+        )]
+
+    def _upload_plan(self, context, items, case_name="geometry"):
+        scene = context.scene if context is not None else bpy.context.scene
+        settings = jobs.from_scene(scene)
+        return cfd_jobs.UploadPlan(
+            settings=settings,
+            items=items,
+            skip_unchanged=not self._force_upload(),
+            case_name=case_name,
+            base_task_id=settings.task_id,
+            base_project_id=settings.project_id,
+        )
+
+    # -- uploads -----------------------------------------------------------
+
+    def upload_case_and_probes(self, context):
+        """Upload the geometry and the probe points before a run"""
+        items = self.prepare_geometry_items(context) + self.prepare_probe_items(context, "foam")
+        return cfd_jobs.submit_upload("Uploading case and probes", self._upload_plan(context, items))
+
+    def upload_geometry(self, context):
+        items = self.prepare_geometry_items(context)
+        return cfd_jobs.submit_upload("Uploading geometry", self._upload_plan(context, items))
+
+    def upload_separate_surfaces(self, context):
+        items = self.prepare_separate_items(context)
+        return cfd_jobs.submit_upload(
+            "Uploading refinement regions", self._upload_plan(context, items)
+        )
+
+    def upload_setset(self, context):
+        items = self.prepare_setset_items(context)
+        if not items:
+            return None
+        return cfd_jobs.submit_upload("Uploading cell sets", self._upload_plan(context, items))
+
+    def upload_epw(self, context=None):
+        items = self.prepare_epw_items(context)
+        return cfd_jobs.submit_upload("Uploading weather file", self._upload_plan(context, items))
+
+    def upload_probe_points(self, context, case_dir="foam"):
+        items = self.prepare_probe_items(context, case_dir)
+        return cfd_jobs.submit_upload("Uploading probe points", self._upload_plan(context, items))
+
+    def upload_epw_and_probes(self, context):
+        """Upload the weather file and the probe points the thresholds sample"""
+        items = self.prepare_epw_items(context) + self.prepare_probe_items(context, "foam")
+        return cfd_jobs.submit_upload("Uploading weather file and probes", self._upload_plan(context, items))
+
+    # -- runs --------------------------------------------------------------
+
+    def _run_plan(self, context, name, config, uploads=(), follow=True, kind="cfd.run"):
+        settings = jobs.from_scene(context.scene)
+        # The task reserves max_runtime_minutes; give the runner a short grace
+        # period after that before the job stops following it.
+        monitor_timeout = (int(settings.max_runtime_minutes or 60) + 15) * 60
+        queue_timeout = (int(settings.max_runtime_minutes or 60) + 15) * 60
+        return cfd_jobs.RunPlan(
+            settings=settings,
+            name=name,
+            config=config,
+            uploads=list(uploads),
+            follow=follow,
+            monitor_timeout=monitor_timeout,
+            queue_timeout=queue_timeout,
+            base_task_id=settings.task_id,
+            base_project_id=settings.project_id,
+            kind=kind,
+        )
+
+    def _submit_run(self, context, label, name, config, uploads=(), follow=True, on_done=None):
+        # Uploads are prepared here, on the main thread: the payloads are
+        # bpy data, the PUTs happen on the job.
+        items = list(uploads)
+        return cfd_jobs.submit_run(
+            label, self._run_plan(context, name, config, items, follow=follow), on_done=on_done
+        )
 
     def write_mesh_files(self, context):
         """Upload geometry, then run the mesh dictionary writer on the case."""
         mesh_properties = bpy.context.scene.Compute.CFD.mesh
-        return launch_cfd_task("setup mesh", {
-            "cmd": "write_mesh",
-            "case_dir": "foam",
-            "base_mesh": mesh_properties.domain_json(),
-            "snappyhex_mesh": mesh_properties.snappy_json(),
-        }, upload=lambda: self.upload_geometry(context))
+        return self._submit_run(
+            context, "Writing mesh files", "setup mesh",
+            {
+                "cmd": "write_mesh",
+                "case_dir": "foam",
+                "base_mesh": mesh_properties.domain_json(),
+                "snappyhex_mesh": mesh_properties.snappy_json(),
+            },
+            uploads=self.prepare_geometry_items(context),
+            follow=False,
+        )
 
     def write_solver_files(self, context):
         solver_properties = bpy.context.scene.Compute.CFD.solver
-        return launch_cfd_task("setup solution", {
-            "cmd": "write_solution",
-            "case_dir": "foam",
-            "solution": solver_properties.to_json(),
-        })
+        return self._submit_run(
+            context, "Writing solver files", "setup solution",
+            {
+                "cmd": "write_solution",
+                "case_dir": "foam",
+                "solution": solver_properties.to_json(),
+            },
+            follow=False,
+        )
 
     def run_mesh_pipeline(self, context):
         decompN = bpy.context.scene.Compute.CFD.task.decompN
@@ -353,13 +484,17 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             # system/topoSetDict. MagPy still writes the legacy file.
             logger.warning("Cell sets are not written for OpenFOAM 14 yet. Meshing without them.")
 
-        return launch_cfd_task("mesh", {
-            "task_type": "cfd",
-            "cmd": "pipeline",
-            "case_dir": "foam",
-            "cpus": [int(i) for i in decompN],
-            "commands": commands,
-        }, upload=lambda: self.upload_geometry(context))
+        return self._submit_run(
+            context, "Running mesh pipeline", "mesh",
+            {
+                "task_type": "cfd",
+                "cmd": "pipeline",
+                "case_dir": "foam",
+                "cpus": [int(i) for i in decompN],
+                "commands": commands,
+            },
+            uploads=self.prepare_geometry_items(context),
+        )
 
     def run_solver(self, context):
         """Run foamRun, which reads the solver module from the controlDict.
@@ -370,17 +505,21 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         """
         control_properties = bpy.context.scene.Compute.CFD.control
         decompN = bpy.context.scene.Compute.CFD.task.decompN
-        return launch_cfd_task("solution", {
-            "task_type": "cfd",
-            "cmd": "pipeline",
-            "case_dir": "foam",
-            "commands": [
-                "foamRun",
-                "reconstructPar -noZero",
-            ],
-            "cpus": [int(i) for i in decompN],
-            "iterations": {"init": control_properties.endTime},
-        }, upload=lambda: self.upload_geometry(context))
+        return self._submit_run(
+            context, "Running solver", "solution",
+            {
+                "task_type": "cfd",
+                "cmd": "pipeline",
+                "case_dir": "foam",
+                "commands": [
+                    "foamRun",
+                    "reconstructPar -noZero",
+                ],
+                "cpus": [int(i) for i in decompN],
+                "iterations": {"init": control_properties.endTime},
+            },
+            uploads=self.prepare_geometry_items(context),
+        )
 
     def run_wind_tunnel(self, context):
         mesh_properties = bpy.context.scene.Compute.CFD.mesh
@@ -420,55 +559,10 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         if probe:
             config["probe"] = probe
 
-        return launch_cfd_task("VirtualWindTunnel", config, upload=lambda: self.upload_case_and_probes(context))
-
-    def probe_vwt(self, context):
-        postproc_properties = bpy.context.scene.Compute.CFD.postproc
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        attrs = {
-            "auto_load_probes": False,
-            "probe_fields": "Utrans,p",
-            "task_case_dir": "results/VWT"
-        }
-
-        # Backup original values and set them with above values
-        org_attrs = {key: getattr(postproc_properties, key) for key in attrs.keys()}
-        [setattr(postproc_properties, key, value) for key, value in attrs.items()]
-
-        self.probe_selected(context)
-
-        # Set the original values again
-        [setattr(postproc_properties, key, value) for key, value in org_attrs.items()]
-
-    def upload_epw(self, context=None):
-        task_id = bpy.context.scene.Compute.CFD.task.task_id
-
-        epw_file = resolve_epw_path()
-        epw_name = os.path.basename(epw_file)
-        weather_file_path = f"weather/{epw_name}"
-
-        with open(epw_file, "rb") as handle:
-            logger.info(f"Uploading file {epw_file}")
-            put_task_file(task_id, weather_file_path, handle.read())
-
-        return weather_file_path
-
-    def threshold_config(self, context):
-        """The thresholds from the panel, ready to send in a MagPy config"""
-        control_properties = bpy.context.scene.Compute.CFD.control
-        try:
-            thresholds = json.loads(control_properties.thresholds or "[]")
-        except ValueError as err:
-            raise Exception(f"Thresholds are not valid JSON: {err}")
-        if not thresholds:
-            raise Exception("No thresholds set. Choose a preset in the Wind Threshold panel.")
-        return thresholds
-
-    def upload_epw_and_probes(self, context):
-        """Upload the weather file and the probe points the thresholds sample"""
-        self.upload_epw(context)
-        self.upload_probe_points(context, "foam")
+        uploads = self.prepare_geometry_items(context) + self.prepare_probe_items(context, "foam")
+        return self._submit_run(
+            context, "Virtual wind tunnel", "VirtualWindTunnel", config, uploads=uploads
+        )
 
     def run_wind_thresholds(self, context):
         """Count the hours over the thresholds of a solved wind tunnel
@@ -514,8 +608,9 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             f"from {config['epw_file']} into {config['out_dir']}"
         )
 
-        return launch_cfd_task(
-            "WindThreshold", config, upload=lambda: self.upload_epw_and_probes(context)
+        uploads = self.prepare_epw_items(context) + self.prepare_probe_items(context, "foam")
+        return self._submit_run(
+            context, "Wind thresholds", "WindThreshold", config, uploads=uploads
         )
 
     def local_task_dir(self):
@@ -547,64 +642,38 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             raise Exception("No task selected. Use CFD > Task > Get or Create first.")
         return task_id
 
-    def _task_files(self):
-        task_id = bpy.context.scene.Compute.CFD.task.task_id
-        if not task_id:
-            return [], ""
-        return list_task_tree(task_id), task_id
+    # -- cleaning ----------------------------------------------------------
 
-    def _delete_files(self, task_id, paths):
-        for path in sorted(paths, reverse=True):
-            delete_task_file(task_id, path)
-            logger.info(f"Deleted task file: {path}")
-            time.sleep(0.02)
+    def _clean_plan(self, context, keep):
+        settings = jobs.from_scene(context.scene)
+        return cfd_jobs.CleanPlan(
+            settings=settings,
+            keep=keep,
+            base_task_id=settings.task_id,
+            base_project_id=settings.project_id,
+        )
+
+    def clean_task(self, context):
+        if not bpy.context.scene.Compute.CFD.task.task_id:
+            logger.info("No task set. Nothing to clean.")
+            return None
+        kept = ("logs/", "config/")
+        keep = lambda path: not path.startswith(kept)
+        return cfd_jobs.submit_clean("Cleaning the task", self._clean_plan(context, keep))
 
     def clean_processor_dirs(self, context):
-        files, task_id = self._task_files()
-        processor_paths = [path for path in files if re.search(r"(^|/)processor[0-9]+/", path)]
-        logger.info(f"Got {len(processor_paths)} processor files")
-        self._delete_files(task_id, processor_paths)
+        keep = lambda path: bool(re.search(r"(^|/)processor[0-9]+/", path))
+        return cfd_jobs.submit_clean("Cleaning processor dirs", self._clean_plan(context, keep))
 
     def clean_mesh_files(self, context, path_prefix="foam"):
-        files, task_id = self._task_files()
-        mesh_files = [
-            path for path in files
-            if re.match(rf"{path_prefix}/constant/polyMesh/", path)
-            or path in (f"{path_prefix}/case.foam", f"{path_prefix}/system/blockMeshDict")
-        ]
-        logger.info(f"Got {len(mesh_files)} mesh files")
-        self._delete_files(task_id, mesh_files)
-
-    def load_thresholds(self, context):
-        """Colour the probed objects with the wind threshold results
-
-        The windThresholds application writes one sampled file per hour window:
-        window 17 is the whole year and 1-16 are the Lawson seasons and times
-        of day. Each threshold holds the fraction of that window's hours above
-        the threshold speed, so the colour scale is fixed to 0-1 (0-100%).
-        """
-        postproc_properties = bpy.context.scene.Compute.CFD.postproc
-
-        attrs = {
-            "task_case_dir": postproc_properties.threshold_case_dir,
-            "probe_min_range": 0.0,
-            "probe_max_range": 1.0,
-        }
-        org_attrs = {key: getattr(postproc_properties, key) for key in attrs.keys()}
-        [setattr(postproc_properties, key, value) for key, value in attrs.items()]
-        try:
-            logger.info(
-                f"Loading wind thresholds from {postproc_properties.threshold_case_dir} "
-                f"window {postproc_properties.threshold_window} "
-                f"fields {postproc_properties.threshold_fields or 'all'}"
+        def keep(path):
+            return bool(
+                re.match(rf"{path_prefix}/constant/polyMesh/", path)
+                or path in (f"{path_prefix}/case.foam", f"{path_prefix}/system/blockMeshDict")
             )
-            return self.load_probes(
-                context,
-                window=postproc_properties.threshold_window,
-                fields=postproc_properties.threshold_fields,
-            )
-        finally:
-            [setattr(postproc_properties, key, value) for key, value in org_attrs.items()]
+        return cfd_jobs.submit_clean("Cleaning mesh files", self._clean_plan(context, keep))
+
+    # -- probes and results ------------------------------------------------
 
     def probe_sets(self, context, required=True):
         """The objects to probe: the configured probe object, else the selection"""
@@ -617,34 +686,17 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
 
         if not sets and required:
             raise Exception("Select the mesh objects to probe, or set a probe object in the post-processing panel")
-
         return sets
 
     def probe_points_path(self, name, case_dir):
         """Where the probe points of a set are uploaded in a case"""
         return f"{case_dir.strip('/')}/system/probes/{name}.pts"
 
-    def upload_probe_points(self, context, case_dir="foam"):
-        """Upload the probe points as a file the case can read
-
-        The wind tunnel reads them from foam/, which it copies into the
-        template of every angle case.
-        """
-        task_id = bpy.context.scene.Compute.CFD.task.task_id
-        response = None
-
-        for probe_set in self.probe_sets(context, required=False):
-            name = probe_set.get("name")
-            path = self.probe_points_path(name, case_dir)
-            logger.info(f"Uploading {len(probe_set['points'])} probe points for {name} to {path}")
-            response = put_task_file(task_id, path, points_to_bytes(probe_set["points"]))
-
-        return response
-
-    def probe_config(self, context, required=True):
+    def probe_config(self, context, required=True, fields=None):
         """The probe points and fields, ready to send in a MagPy config"""
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
-        fields = [i.strip() for i in postproc_properties.probe_fields.split(",") if i.strip()]
+        fields = fields if fields is not None else postproc_properties.probe_fields
+        fields = [i.strip() for i in fields.split(",") if i.strip()]
         sets = self.probe_sets(context, required=required)
 
         if not sets:
@@ -659,36 +711,69 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
             ],
         }
 
-    def probe_selected(self, context, dependent_on=None):
+    def _probe_config_builder(self, case_dir, fields, sets):
+        """A worker callable that assembles the probe config.
+
+        The sampled times are a gateway listing, so this cannot run in the
+        operator; it uses only pure helpers and HTTP.
+        """
+        def build(task_id):
+            times = case_time_names(task_id, case_dir)
+            config = {
+                "task_type": "cfd",
+                "cmd": "pipeline",
+                "case_dir": case_dir,
+                "cpus": [8, 1, 1],
+                "commands": ["write_sample_set", *probe_commands(task_id, case_dir, times)],
+                "fields": fields,
+                "sets": sets,
+            }
+            if times:
+                config["overrides"] = probe_time_overrides(times)
+            return config
+
+        return build
+
+    def _submit_probe(self, context, case_dir, fields, auto_load):
+        probe = self.probe_config(context, fields=fields)
+        settings = bpy.context.scene.Compute.CFD.task
+        if not settings.task_id:
+            raise Exception("No task selected. Use CFD > Task > Get or Create first.")
+        snapshot = jobs.from_scene(context.scene)
+        plan = cfd_jobs.ProbeRunPlan(
+            settings=snapshot,
+            name="probe",
+            build_config=self._probe_config_builder(case_dir, probe["fields"], probe["sets"]),
+            uploads=self.prepare_probe_items(context, case_dir),
+            follow=bool(auto_load),
+            base_task_id=snapshot.task_id,
+            base_project_id=snapshot.project_id,
+        )
+        on_done = None
+        if auto_load:
+            on_done = lambda task: self._load_probes_after(context, task, case_dir, probe["fields"])
+        return cfd_jobs.submit_probe("Probe selected", plan, on_done=on_done)
+
+    def probe_selected(self, context):
         """Probe the selected objects (or the probe object) in the solved case"""
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
-
-        probe = self.probe_config(context)
-        task_id = bpy.context.scene.Compute.CFD.task.task_id
-        case_dir = postproc_properties.task_case_dir
-        times = case_time_names(task_id, case_dir)
-
-        config = {
-            "task_type": "cfd",
-            "cmd": "pipeline",
-            "case_dir": case_dir,
-            "cpus": [8, 1, 1],
-            "commands": ["write_sample_set", *probe_commands(task_id, case_dir, times)],
-            "fields": probe["fields"],
-            "sets": probe["sets"],
-        }
-        if times:
-            config["overrides"] = probe_time_overrides(times)
-
-        task = launch_cfd_task(
-            "probe", config, upload=lambda: self.upload_probe_points(context, case_dir)
+        return self._submit_probe(
+            context,
+            case_dir=postproc_properties.task_case_dir,
+            fields=postproc_properties.probe_fields,
+            auto_load=bool(postproc_properties.auto_load_probes),
         )
 
-        if postproc_properties.auto_load_probes:
-            wait_for_task(task)
-            self.load_probes(context)
+    def probe_vwt(self, context):
+        """Probe the wind tunnel angles without loading the results"""
+        return self._submit_probe(
+            context, case_dir="results/VWT", fields="Utrans,p", auto_load=False
+        )
 
-        return task
+    def _load_probes_after(self, context, task, case_dir, fields):
+        if not task or task.get("status") != "COMPLETED":
+            return None
+        return self.load_probes(context, fields=fields, case_dir=case_dir)
 
     def rescale_selected(self, context):
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
@@ -726,42 +811,6 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
                 obj, scale=scale, attr_name=attr_name, colorscale=colorscale
             )
 
-    def load_probe_file(self, context, filename="", fields=None, local_dir=None):
-        """Read one sampled .xy file and colour the objects from it
-
-        With *local_dir* the file is read from that folder on this machine,
-        otherwise it is downloaded from the task.
-        """
-        postproc_properties = bpy.context.scene.Compute.CFD.postproc
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
-
-        path = filename.strip("/")
-        scale = [postproc_properties.probe_min_range, postproc_properties.probe_max_range]
-
-        if local_dir:
-            file_path = os.path.join(local_dir, path.replace("/", os.sep))
-            logger.info(f"Reading probe results from {file_path}")
-            with open(file_path, "r") as handle:
-                data = handle.read()
-            handle_probe_data(
-                path, data, scale=scale, fields=fields,
-                colorscale=postproc_properties.color_scale,
-            )
-            return None
-
-        logger.info(f"Downloading probe results: {path}")
-        response = get_task_file(task_id, path)
-        data = getattr(response, "read_content", None)
-        if data is None:
-            logger.warning(f"No data returned for {path}")
-            return None
-
-        handle_probe_data(
-            f"/v1/task/{task_id}/file/{path}", data, scale=scale, fields=fields,
-            colorscale=postproc_properties.color_scale,
-        )
-        return None
-
     def local_probe_files(self, local_dir, case_dir, window=None):
         """Relative paths of the sampled .xy files under a local case folder"""
         root = os.path.join(local_dir, case_dir.strip("/").replace("/", os.sep), "postProcessing")
@@ -777,7 +826,20 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
                     found.append(os.path.relpath(path, local_dir).replace(os.sep, "/"))
         return filter_probe_files(sorted(found), window)
 
-    def load_probes(self, context, window=None, fields=None):
+    def _load_plan(self, context, case_dir, list_files, apply, reader, key, label,
+                   task_id=None):
+        task_id = self._require_task_id() if task_id is None else task_id
+        plan = cfd_jobs.LoadPlan(
+            settings=jobs.from_scene(context.scene),
+            task_id=task_id,
+            list_files=list_files,
+            apply=apply,
+            reader=reader,
+            key=key,
+        )
+        return cfd_jobs.submit_load(label, plan)
+
+    def load_probes(self, context, window=None, fields=None, case_dir=None, scale=None):
         """Download the sampled .xy files and colour the probed objects.
 
         OpenFOAM writes one file per sample set and time with a column per
@@ -788,103 +850,143 @@ class SCENE_OT_cfdOperators(bpy.types.Operator):
         only those fields, so a large result set can be loaded a part at a time.
         """
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
-
+        case_dir = str(case_dir or postproc_properties.task_case_dir).strip("/")
         local_dir = self.local_task_dir()
-        if local_dir:
-            logger.info(f"Reading probe results from {local_dir}")
-            filenames = self.local_probe_files(local_dir, postproc_properties.task_case_dir, window=window)
-        else:
-            task_id = self._require_task_id()
+        task_id = "" if local_dir else self._require_task_id()
+        scale = list(scale or [postproc_properties.probe_min_range, postproc_properties.probe_max_range])
+        colorscale = postproc_properties.color_scale
 
+        def list_files():
+            if local_dir:
+                logger.info(f"Reading probe results from {local_dir}")
+                return [
+                    TransferItem(path=path)
+                    for path in self.local_probe_files(local_dir, case_dir, window=window)
+                ]
             logger.info(f"Getting file list for task: {task_id}")
             all_files = list_task_tree(task_id)
-
-            prefix = f"{postproc_properties.task_case_dir}/postProcessing/"
+            prefix = f"{case_dir}/postProcessing/"
             filenames = [path for path in all_files if path.startswith(prefix) and path.endswith(".xy")]
             filenames = filter_probe_files(filenames, window)
-        #filenames = filenames[:1] # for debugging only
+            logger.info(f"Got {len(filenames)} probe files")
+            return [TransferItem(path=path) for path in filenames]
 
-        if not filenames:
-            logger.warning(f"No probe results found under {postproc_properties.task_case_dir}. Run a probe first.")
-            return None
+        def reader(item):
+            if local_dir:
+                return local_text(local_dir, item.path)
+            return download_text(task_id, item.path)
 
-        logger.info(f"Got {len(filenames)} probe files: {filenames}")
+        def apply(name, payload):
+            url = name if local_dir else f"/v1/task/{task_id}/file/{name}"
+            handle_probe_data(
+                url, payload, scale=scale, fields=fields, colorscale=colorscale
+            )
 
-        for filename in filenames:
-            self.load_probe_file(context, filename=filename, fields=fields, local_dir=local_dir)
+        return self._load_plan(
+            context, case_dir, list_files, apply, reader,
+            key="probes:%s:%s" % (case_dir, window or ""),
+            label="Loading probes",
+            task_id=task_id,
+        )
 
-        return None
+    def load_probe_file(self, context, filename="", fields=None, local_dir=None):
+        """Read one sampled .xy file and colour the objects from it"""
+        postproc_properties = bpy.context.scene.Compute.CFD.postproc
+        path = filename.strip("/")
+        local_dir = local_dir or (self.local_task_dir() or None)
+        task_id = "" if local_dir else self._require_task_id()
+        scale = [postproc_properties.probe_min_range, postproc_properties.probe_max_range]
+        colorscale = postproc_properties.color_scale
+
+        def reader(item):
+            if local_dir:
+                return local_text(local_dir, item.path)
+            return download_text(task_id, item.path)
+
+        def apply(name, payload):
+            url = name if local_dir else f"/v1/task/{task_id}/file/{name}"
+            handle_probe_data(name if local_dir else url, payload, scale=scale, fields=fields,
+                              colorscale=colorscale)
+
+        return self._load_plan(
+            context, "", lambda: [TransferItem(path=path)], apply, reader,
+            key="probe_file:%s" % path, label="Loading probe file",
+            task_id=task_id,
+        )
+
+    def load_thresholds(self, context):
+        """Colour the probed objects with the wind threshold results
+
+        The windThresholds application writes one sampled file per hour window:
+        window 17 is the whole year and 1-16 are the Lawson seasons and times
+        of day. Each threshold holds the fraction of that window's hours above
+        the threshold speed, so the colour scale is fixed to 0-1 (0-100%).
+        """
+        postproc_properties = bpy.context.scene.Compute.CFD.postproc
+        logger.info(
+            f"Loading wind thresholds from {postproc_properties.threshold_case_dir} "
+            f"window {postproc_properties.threshold_window} "
+            f"fields {postproc_properties.threshold_fields or 'all'}"
+        )
+        return self.load_probes(
+            context,
+            window=postproc_properties.threshold_window,
+            fields=postproc_properties.threshold_fields,
+            case_dir=postproc_properties.threshold_case_dir,
+            scale=[0.0, 1.0],
+        )
 
     def load_field_result_matrix(self, context, filename=""):
-        from procedural_compute.core.operators import fetch_async, fetch_sync, test_async
-
+        """Load one result matrix file with the same job machinery"""
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
-        (project_id, task_id) = bpy.context.scene.Compute.CFD.task.ids
+        task_id = self._require_task_id()
+        path = filename.strip("/")
+        scale = [postproc_properties.probe_min_range, postproc_properties.probe_max_range]
+        colorscale = postproc_properties.color_scale
 
-        file_url = f"/v1/task/{task_id}/file/{filename.strip('/')}"
+        def apply(name, payload):
+            handle_result_matrix_data(
+                f"/v1/task/{task_id}/file/{name}", payload,
+                scale=scale, colorscale=colorscale,
+            )
 
-        logger.info(f"Requests async download of file from: {file_url}")
-        fetch_async(
-            file_url,
-            callback=handle_result_matrix_data,
-            callback_kwargs={
-                "scale": [postproc_properties.probe_min_range, postproc_properties.probe_max_range],
-                "colorscale": postproc_properties.color_scale,
-            },
-            timeout=600,
+        return self._load_plan(
+            context, "", lambda: [TransferItem(path=path)], apply,
+            lambda item: download_text(task_id, item.path),
+            key="matrix:%s" % path, label="Loading result matrix",
         )
-        #test_async(url=file_url, callback=handle_probe_data)
 
     def load_field_result_matrices(self, context):
         postproc_properties = bpy.context.scene.Compute.CFD.postproc
         task_id = self._require_task_id()
+        case_dir = postproc_properties.matrix_result_case_dir.strip("/")
+        scale = [postproc_properties.probe_min_range, postproc_properties.probe_max_range]
+        colorscale = postproc_properties.color_scale
 
-        # We should first check the VWT folder and get all of the angles that are available
-        logger.info(f"Getting file list for task: {task_id}")
-        all_files = list_task_tree(task_id)
+        def list_files():
+            logger.info(f"Getting file list for task: {task_id}")
+            all_files = list_task_tree(task_id)
+            prefix = f"{case_dir}/0/"
+            fields = [path.split("/")[-1] for path in all_files if path.startswith(prefix)]
+            logger.info(f"Got fields: {fields} from files in 0 folder")
+            if not fields:
+                return []
+            pattern = f"{case_dir}/[^/]*\\.({'|'.join(fields)})"
+            filenames = [path for path in all_files if re.match(pattern, path)]
+            logger.info(f"Getting result matrix: {len(filenames)} file(s)")
+            return [TransferItem(path=path) for path in filenames]
 
-        # Look at the 0 folder to get the fields
-        prefix = f"{postproc_properties.matrix_result_case_dir}/0/"
-        field_filenames = {path for path in all_files if path.startswith(prefix)}
-        fields = [i.split("/")[-1] for i in field_filenames]
-        logger.info(f"Got fields: {fields} from files in 0 folder: {field_filenames}")
+        def apply(name, payload):
+            handle_result_matrix_data(
+                f"/v1/task/{task_id}/file/{name}", payload,
+                scale=scale, colorscale=colorscale,
+            )
 
-        # Filter just the files we want
-        _regex = f"{postproc_properties.matrix_result_case_dir}/[^/]*\\.({'|'.join(fields)})"
-        filenames = [path for path in all_files if re.match(_regex, path)]
-        #filenames = filenames[:1] # for debugging only
-        logger.info(f"Getting result matrix: {filenames}")
-
-        for filename in filenames:
-            self.load_field_result_matrix(context, filename=filename)
-
-    def clean_task(self, context):
-        settings = bpy.context.scene.Compute.CFD.task
-        project_id = settings.project_id
-        task_id = settings.task_id
-        if not task_id:
-            logger.info("No task set. Nothing to clean.")
-            return None
-        try:
-            files = list_task_tree(task_id)
-        except DoesNotExist:
-            files = None
-        except RequestError as exc:
-            if exc.status_code != 404:
-                raise
-            files = None
-        if files is None:
-            logger.info(f"Task {task_id} does not exist. Clearing the stored task id.")
-            settings.task_id = ""
-            settings.task_data = ""
-            return None
-        kept = ("logs/", "config/")
-        case_files = [path for path in files if not path.startswith(kept)]
-        logger.info(f"Deleting {len(case_files)} files on task {task_id}")
-        to_json(case_files, log=True)
-        self._delete_files(task_id, case_files)
-        tasks = list_project_tasks(project_id) if project_id else []
-        logger.info(f"Project {project_id} has {len(tasks)} tasks. Leaving them in place.")
+        return self._load_plan(
+            context, case_dir, list_files, apply,
+            lambda item: download_text(task_id, item.path),
+            key="matrix:%s" % case_dir, label="Loading result matrices",
+        )
 
 
 bpy.utils.register_class(SCENE_OT_cfdOperators)

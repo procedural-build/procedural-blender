@@ -90,8 +90,41 @@ def _store_session(auth_settings, user):
     )
 
 
+def _identity(user):
+    return (user.username, user.accounts_url, user.host_url)
+
+
+def merge_session(clone, target=None):
+    """Copy a finished job's refreshed tokens back into the live session.
+
+    Called on the main thread by the job's completion step. When the signed-in
+    account changed while the job ran, the clone's tokens are dropped rather
+    than overwriting the new session.
+    """
+    target = USER[0] if target is None else target
+    if clone is None or clone is target:
+        return False
+    if _identity(clone) != _identity(target):
+        logger.info("Dropping the job's tokens: the signed-in account changed")
+        return False
+    if clone._access_token:
+        target._access_token = clone._access_token
+    if clone._refresh_token:
+        target._refresh_token = clone._refresh_token
+    if clone.memberships:
+        target.memberships = list(clone.memberships)
+    if clone.company_id:
+        target.company_id = clone.company_id
+    _store_session(_scene_auth(), target)
+    return True
+
+
 def sync_user(login=False, settings=None, user=None, records=None):
-    """Copy the Authentication panel into the module user before a request."""
+    """Copy the Authentication panel into the module user before a request.
+
+    Main thread only. Jobs receive a clone of this user instead (see
+    ``compute/context.py``); a worker must never call this.
+    """
     auth_settings = _scene_auth(settings)
     user = USER[0] if user is None else user
 

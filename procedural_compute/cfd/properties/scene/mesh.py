@@ -100,16 +100,27 @@ class SCENE_PROPS_COMPUTE_CFDMesh(bpy.types.PropertyGroup):
         box_layout.row().prop(self, "addLayers")
 
         # Operators
-        layout.row().operator("scene.compute_operators_cfd", text="Upload Geometry").command = "upload_geometry"
-        layout.row().operator("scene.compute_operators_cfd", text="Write Mesh Files").command = "write_mesh_files"
-        layout.row().operator("scene.compute_operators_cfd", text="Write Solver Files").command = "write_solver_files"
-
-        layout.row().operator("scene.compute_operators_cfd", text="Run Mesh Pipeline").command = "run_mesh_pipeline"
+        from .control import mutating_busy
+        busy = mutating_busy()
+        for label, command in (
+            ("Upload Geometry", "upload_geometry"),
+            ("Write Mesh Files", "write_mesh_files"),
+            ("Write Solver Files", "write_solver_files"),
+            ("Run Mesh Pipeline", "run_mesh_pipeline"),
+        ):
+            row = layout.row()
+            row.enabled = not busy
+            row.operator("scene.compute_operators_cfd", text=label).command = command
 
         box_layout = layout.box()
         box_layout.row().label(text="Clean/delete methods (use with caution):")
-        box_layout.row().operator("scene.compute_operators_cfd", text="Clean Processor Dirs").command = "clean_processor_dirs"
-        box_layout.row().operator("scene.compute_operators_cfd", text="Clean Mesh Files").command = "clean_mesh_files"
+        for label, command in (
+            ("Clean Processor Dirs", "clean_processor_dirs"),
+            ("Clean Mesh Files", "clean_mesh_files"),
+        ):
+            row = box_layout.row()
+            row.enabled = not busy
+            row.operator("scene.compute_operators_cfd", text=label).command = command
 
 
         '''

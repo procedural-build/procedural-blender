@@ -4,14 +4,20 @@ The gateway is the serverless API. A task submit starts a run. Case files
 and the MagPy ``config.json`` are written onto that task with the file API.
 """
 
+from urllib import request as Req
 import json
 import logging
 import time
 
-from .exceptions import DoesNotExist, MultipleObjectsReturned, RequestError
-from .auth import USER
+from .exceptions import DoesNotExist, MultipleObjectsReturned, RequestError, TaskBusy
+from .auth import DEFAULT_TIMEOUT, UPLOAD_TIMEOUT
+from .context import current_user
 
 logger = logging.getLogger(__name__)
+
+# The direct file endpoint rejects payloads over this size; anything larger
+# needs the staged upload-url -> PUT -> import route.
+FILE_SIZE_CAP_BYTES = 10 * 1024 * 1024
 
 
 INSTANCE_TYPES = (
@@ -47,31 +53,41 @@ class GenericViewSet():
         return "%s%s" % (base, object_id)
 
     def list(self, query_params=None):
-        return USER[0].request("GET", self.base_path, query_params=query_params)
+        return _user().request("GET", self.base_path, query_params=query_params)
 
     def retrieve(self, object_id, query_params=None):
-        return USER[0].request("GET", self.object_path(object_id), query_params=query_params)
+        return _user().request("GET", self.object_path(object_id), query_params=query_params)
 
     def create(self, data, raw=False):
-        return USER[0].request("POST", self.base_path, data=data, raw=raw)
+        return _user().request("POST", self.base_path, data=data, raw=raw)
 
     def update(self, object_id, data, query_params=None, raw=False):
-        return USER[0].request(
+        return _user().request(
             "PUT", self.object_path(object_id), data=data, query_params=query_params, raw=raw
         )
 
     def partial_update(self, object_id, data, query_params=None, raw=False):
-        return USER[0].request(
+        return _user().request(
             "PATCH", self.object_path(object_id), data=data, query_params=query_params, raw=raw
         )
 
     def delete(self, object_id, query_params=None):
-        return USER[0].request("DELETE", self.object_path(object_id), query_params=query_params)
+        return _user().request("DELETE", self.object_path(object_id), query_params=query_params)
 
 
 def _user():
-    from ..secrets import sync_user
-    return sync_user(login=True)
+    """The request user for this thread: the panel's on the main thread, a
+    job's clone on the control thread (see ``context.py``)."""
+    return current_user()
+
+
+def is_terminal(task):
+    """True when the gateway will not change the task on its own again."""
+    return str((task or {}).get("status") or "") in _TERMINAL_STATUSES
+
+
+def is_active(task):
+    return not is_terminal(task)
 
 
 def run_params(settings):
@@ -215,34 +231,154 @@ def submit_task(project_id, name, task_type="cfd", instance_type="c7i.2xlarge",
     return get_task(task_id)
 
 
-def put_task_file(task_id, path, payload):
+def put_task_file(task_id, path, payload, timeout=None):
     relative = path.strip("/")
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
-    return _user().request("PUT", "/v1/task/%s/file/%s" % (task_id, relative), payload, raw=True)
+    return _user().request(
+        "PUT", "/v1/task/%s/file/%s" % (task_id, relative), payload, raw=True,
+        timeout=UPLOAD_TIMEOUT if timeout is None else timeout,
+    )
 
 
-def get_task_file(task_id, path):
-    return _user().request("GET", "/v1/task/%s/file/%s" % (task_id, path.strip("/")))
+def get_task_file(task_id, path, timeout=None):
+    return _user().request(
+        "GET", "/v1/task/%s/file/%s" % (task_id, path.strip("/")),
+        timeout=UPLOAD_TIMEOUT if timeout is None else timeout,
+    )
 
 
-def delete_task_file(task_id, path):
-    return _user().request("DELETE", "/v1/task/%s/file/%s" % (task_id, path.strip("/")))
+def delete_task_file(task_id, path, timeout=None):
+    return _user().request(
+        "DELETE", "/v1/task/%s/file/%s" % (task_id, path.strip("/")),
+        timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
+    )
 
 
-def list_task_files(task_id, path=""):
+def list_task_files(task_id, path="", timeout=None):
     """Return entries as ``{"file", "kind", "size"}`` for one directory.
 
     The gateway lists one directory at a time. An empty *path* is the task
     root; nested case files are listed by their directory.
     """
     params = {"path": path} if path else None
-    body = _user().request("GET", "/v1/task/%s/file" % task_id, query_params=params)
+    body = _user().request(
+        "GET", "/v1/task/%s/file" % task_id, query_params=params,
+        timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
+    )
     entries = body.get("entries") or [] if isinstance(body, dict) else []
     return [
         {"file": entry.get("name") or "", "kind": entry.get("kind"), "size": entry.get("size")}
         for entry in entries
     ]
+
+
+def recursive_task_tree(task_id, path=""):
+    """The whole tree in one request, with a ``truncated`` flag."""
+    params = {"recursive": "true"}
+    if path:
+        params["path"] = path
+    body = _user().request(
+        "GET", "/v1/task/%s/file" % task_id, query_params=params, timeout=DEFAULT_TIMEOUT
+    )
+    if not isinstance(body, dict):
+        return {"entries": [], "truncated": False}
+    root = str(path or "").strip("/")
+    entries = []
+    for entry in body.get("entries") or []:
+        item = dict(entry)
+        name = str(item.get("path") or item.get("name") or item.get("file") or "")
+        if not item.get("path") and name:
+            item["path"] = "%s/%s" % (root, name) if root else name
+        entries.append(item)
+    return {"entries": entries, "truncated": bool(body.get("truncated"))}
+
+
+def bulk_delete_task_files(task_id, paths, recursive=True, ignore_missing=True):
+    return _user().request(
+        "POST",
+        "/v1/task/%s/file/delete" % task_id,
+        {
+            "paths": list(paths),
+            "recursive": bool(recursive),
+            "ignore_missing": bool(ignore_missing),
+        },
+        timeout=DEFAULT_TIMEOUT,
+    )
+
+
+def create_upload_url(task_id, path, size, sha256=""):
+    return _user().request(
+        "POST",
+        "/v1/task/%s/file/upload-url" % task_id,
+        {"path": path, "size": int(size), "sha256": sha256 or ""},
+        timeout=DEFAULT_TIMEOUT,
+    )
+
+
+def import_staged_file(task_id, key, path, **options):
+    body = {"key": key, "path": path}
+    body.update(options)
+    return _user().request(
+        "POST", "/v1/task/%s/file/import" % task_id, body, timeout=UPLOAD_TIMEOUT
+    )
+
+
+def put_presigned(url, payload, size=None, timeout=UPLOAD_TIMEOUT):
+    """PUT bytes (or a file object) to a presigned S3 URL, without our auth."""
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    headers = {}
+    if size is not None:
+        headers["Content-Length"] = str(int(size))
+    request = Req.Request(url, method="PUT", data=payload, headers=headers)
+    with Req.urlopen(request, timeout=timeout) as response:
+        return getattr(response, "status", 200)
+
+
+def payload_size(payload, size=None):
+    if size is not None:
+        return int(size)
+    try:
+        return len(payload)
+    except TypeError:
+        pass
+    position = payload.tell()
+    payload.seek(0, 2)
+    found = payload.tell()
+    payload.seek(position)
+    return found
+
+
+def upload_file(task_id, path, payload, transport=None, size=None, timeout=None):
+    """Write one case file, choosing the direct or the staged transport."""
+    size = payload_size(payload, size)
+    if transport is None:
+        transport = "direct"
+        if size > FILE_SIZE_CAP_BYTES:
+            from ...jobs import capabilities
+            if capabilities.has("file_upload_url"):
+                transport = "staged"
+
+    if transport == "direct":
+        if hasattr(payload, "read"):
+            payload = payload.read()
+        return put_task_file(task_id, path, payload, timeout=timeout)
+
+    if not size:
+        raise RequestError("Cannot stage an empty upload for %s" % path)
+    created = create_upload_url(task_id, path, size)
+    if not isinstance(created, dict) or not (created.get("url") or created.get("upload_url")):
+        raise RequestError("The gateway did not return an upload URL for %s" % path)
+    url = created.get("url") or created.get("upload_url")
+    key = created.get("key") or ""
+    put_presigned(url, payload, size=size, timeout=UPLOAD_TIMEOUT if timeout is None else timeout)
+    return import_staged_file(task_id, key, path, overwrite=True)
+
+
+def cancel_task(task_id):
+    """Ask the gateway to tear the task down. This destroys its work."""
+    return _user().request("POST", "/v1/task/%s/cancel" % task_id, timeout=DEFAULT_TIMEOUT)
 
 
 def list_task_tree(task_id, path=""):
@@ -290,7 +426,7 @@ def files_ready(task_id):
     return _user().request("POST", "/v1/task/%s/files-ready" % task_id)
 
 
-def wait_until_finished(task, timeout=6 * 60 * 60, poll=2.0, report_every=60.0):
+def wait_until_finished(task, timeout=6 * 60 * 60, poll=2.0, report_every=60.0, on_poll=None):
     """Block until the run finishes and return the updated task.
 
     The wait is logged once a minute rather than once per poll, so a long run
@@ -321,6 +457,8 @@ def wait_until_finished(task, timeout=6 * 60 * 60, poll=2.0, report_every=60.0):
         updated = poll_task(task_id)
         if updated is not None:
             task = updated
+        if on_poll is not None:
+            on_poll(task, waited)
     return task
 
 
@@ -436,16 +574,25 @@ def _awaiting_files(task):
     )
 
 
-def launch_task(settings, name, config, task_type="cfd", upload=None):
+def launch_task(settings, name, config, task_type="cfd", upload=None, wait=True,
+                ready=None, on_project=None):
     """Start a run on the stored task, or on a new one.
 
     One task holds one case. The first call submits it; later calls queue the
     same task again so mesh and solver files from earlier steps stay in the
     case. The task keeps the case name (``task_name``), so the next press of
-    "Get or Create" finds the same case. *upload* writes the case files
+    "Get or Create" finds the same case. *upload(task)* writes the case files
     before the task is marked ready, which is the order the runner needs.
+
+    With ``wait=False`` a reused task that is still running raises
+    :class:`TaskBusy` instead of blocking; the job waits and retries. With
+    ``ready=False`` the caller uploads asynchronously and marks the files
+    ready itself, which is what keeps the gateway order config -> uploads ->
+    files-ready on the job's terms.
     """
     project = ensure_project(settings)
+    if on_project is not None:
+        on_project(project)
     params = run_params(settings)
     case_name = (getattr(settings, "task_name", "") or "").strip() or name
     task = reusable_task(settings)
@@ -456,6 +603,8 @@ def launch_task(settings, name, config, task_type="cfd", upload=None):
         if _awaiting_files(task):
             post_task_config(task["task_id"], prepared)
         else:
+            if not wait and not is_terminal(task):
+                raise TaskBusy(task)
             task = requeue_when_finished(task, None, prepared)
     else:
         task = submit_task(project["project_id"], name=case_name, task_type=task_type, **params)
@@ -463,8 +612,10 @@ def launch_task(settings, name, config, task_type="cfd", upload=None):
         post_task_config(task["task_id"], prepared)
     store_task(settings, task, case_name)
     if upload is not None:
-        upload()
-    if params["target"] == "local":
+        upload(task)
+    if ready is None:
+        ready = params["target"] == "local"
+    if ready:
         files_ready(task["task_id"])
     return task
 

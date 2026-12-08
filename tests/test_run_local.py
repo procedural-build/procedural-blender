@@ -105,7 +105,7 @@ class LocalTargetTests(unittest.TestCase):
                 settings,
                 "demo",
                 {"cmd": "pipeline"},
-                upload=lambda: order.append("upload"),
+                upload=lambda task: order.append("upload"),
             )
         self.assertEqual(order, ["upload"])
         self.assertTrue(_route(user)[-1][1].endswith("/files-ready"))
@@ -129,6 +129,24 @@ class LocalTargetTests(unittest.TestCase):
             view.launch_task(settings, "demo", {"cmd": "pipeline"})
         calls = _route(user)
         self.assertTrue(calls[2][1].endswith("/v1/task/tid-1/requeue"))
+
+    def test_wait_false_reports_a_busy_task_instead_of_blocking(self) -> None:
+        """A job parks on TaskBusy; the control thread never sleeps."""
+        user = MagicMock()
+        user.request.side_effect = [
+            {"task_id": "tid-1", "status": "RUNNING", "target": "local"},
+        ]
+        settings = _Settings(True, task_id="tid-1")
+        with (
+            patch.object(view, "ensure_project", return_value={"project_id": "proj-1"}),
+            patch.object(view, "_user", return_value=user),
+            patch.object(view, "store_task"),
+            patch.object(view.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(view.TaskBusy) as raised:
+                view.launch_task(settings, "demo", {"cmd": "pipeline"}, wait=False)
+        self.assertEqual(raised.exception.task["task_id"], "tid-1")
+        sleep.assert_not_called()
 
     def test_an_awaiting_task_is_reused_without_a_requeue(self) -> None:
         """A task created for geometry upload is queued, not submitted twice."""

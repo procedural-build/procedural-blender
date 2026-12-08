@@ -16,6 +16,7 @@ import bpy
 import procedural_compute.core.properties as properties
 import procedural_compute.core.operators as operators
 import procedural_compute.core.menus as menus
+from procedural_compute.core import jobs
 
 
 def menu_add_north(self, context):
@@ -27,6 +28,7 @@ def menu_add_north(self, context):
 
 
 def register():
+    jobs.register()
     bpy.types.VIEW3D_MT_mesh_add.append(menu_add_north)
     #------------------
     bpy.utils.register_class(menus.scene.SCENE_PT_COMPUTE)
@@ -45,4 +47,6 @@ def unregister():
     bpy.utils.unregister_class(menus.material.MATERIAL_PT_COMPUTE)
 
     bpy.utils.unregister_class(menus.popup.ConfirmDialogue)
+
+    jobs.unregister()
     return

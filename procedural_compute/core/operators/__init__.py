@@ -10,6 +10,5 @@ from .gui import *
 from .mesh import *
 from .object import *
 from .scene import *
-from .aiotasks import *
 from .compute import *
 from .outliner import *
